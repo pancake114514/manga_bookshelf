@@ -127,14 +127,24 @@
   - `Reader.vue` 互斥单/双页加载器、改 40 URL 有界防抖预载、增失败重试 UI、双页书签高亮与锁防抖、保护异步偏好恢复、`async back()` 等候落库并同步目录进度、修封面页码与自由缩放点击误翻及悬停/弹窗自动隐藏保护；`ImportDialog`/`EditDialog`/`LibraryDialog` 补齐关窗锁定、模式切换重置、`scanGen`/`batchRunId`/`seriesReqGen` 与 `effectively_empty` 对齐。
 - **验证门禁（全绿）**：后端 `cargo test --lib` **89 passed** + `cargo clippy --all-targets -- -D warnings` 零警告；前端 `npm test`（13 passed + naming ALL PASS）、`npm run lint`、`npm run typecheck`、`npm run build` 全部通过。
 
-### 0.12 2026-11-28 Phase 3 + 自适应网格平滑重排实施完成
+### 0.12 2026-11-28 Phase 3 + 自适应网格平滑重排实施完成（`d5fd36a`）
 
-- **前端自适应网格 FLIP 平滑重排**：新增纯几何增量计算模块 `frontend/src/reflow.js`（及 `frontend/test/reflow.test.mjs` 单元测试）与 `frontend/src/composables/useGridReflow.js`（`ResizeObserver` + 单批读/单批 WAAPI 合成层 `translate3d` 补间动画 + 视口缓冲裁剪 + 在途动画连续接力 + `prefers-reduced-motion` 尊重），已接入 `Bookshelf.vue`（响应窗口/侧栏宽度变化、密度切换、系列组折叠）与 `DirectoryView.vue`（缩略图网格列数重排）。
+- **前端自适应网格 FLIP 平滑重排**：新增纯几何增量计算模块 `frontend/src/reflow.js`（及 `frontend/test/reflow.test.mjs` 单元测试）与 `frontend/src/composables/useGridReflow.js`（`ResizeObserver` + 单批读/单批 WAAPI 合成层 `translate3d` 补间动画 + 视口缓冲裁剪 + 在途动画连续接力 + `prefers-reduced-motion` 尊重），已接入 `Bookshelf.vue`（响应窗口/侧栏宽度变化、密度切换、系列组折叠与 R-18 显隐切换；R-18 切换保留 `renderCount` 预算并对新显现卡片执行同曲线 `opacity` 淡入，平滑滑移与快速连点中途折返一致）与 `DirectoryView.vue`（缩略图网格列数重排）。
 - **后端（Schema v5、相对路径、跨盘迁移与查询扩展性）**：
   - Schema v5 与路径模型：`db.rs` 新增升级前自动 `checkpoint + .bak-v{current}` 备份、前向版本拒绝、`CHECK(last_read_idx >= 0)` 与 5 条性能/唯一索引，并在同事务内将 `objects`/`images` 路径转为相对 `storage_root` 的 `/` 路径（剥离 `\\?\`）；`library_manager.rs` 新增 `strip_win_verbatim`/`normalize_lexical_key`/`to_stored_rel_path`/`resolve_stored_path` 并修正 `map_path` 保留文件名原始大小写；`service.rs` 在全部读路径按权威 `storage_root` 解析物理路径，全部写路径保存相对路径。
   - 跨盘迁移：`library_manager::move_dir_with_cross_device_fallback` 在同盘优先 `fs::rename`，跨设备错误自动降级「递归复制 + 文件数/字节校验 → DB 提交 → 删除源目录」，回滚按 `MoveKind` 精准清理拷贝产物。
   - 扩展性与文件健壮性：`assemble_objects` 按 500 分块执行 `IN (?)`；`query_objects` 将 R-18/搜索/系列/多类别标签筛选下推 SQL；消除 `verify_library`/`prepare_library_migration`/`get_object_detail`/`get_tag_values` N+1；`storage_path_taken` 改索引+词法查找不触盘；Windows `verify_library`/`apply_verify_fixes` 文件名大小写不敏感；`thumbnail::thumb_prefix` 使用 `normalize_lexical_key`；`file_ops` `collect_images` 强制 `is_file()` 且 `find_thumb_cover` 按自然序确定性选择；`get_objects.filters` 去掉 JSON 二次序列化改传结构化对象。
   - 验证门禁（全绿）：Rust `cargo test --lib` 102/102 通过、`cargo clippy --all-targets -- -D warnings` 零告警；前端 `npm test`（`api.test.mjs` 14、`naming.test.mjs` 12、`reflow.test.mjs` 13 全 PASS）、`npm run lint`、`npm run typecheck` 与 `npm run build` 全部通过。
+
+### 0.13 2026-11-28 远端同步与剩余计划（Phase 4）梳理
+
+- **远端基线**：Phase 0–3 全部代码与配套文档已提交并推送至 `origin/master`（`0247e3a..d5fd36a`）。
+- **剩余待实施计划（Phase 4，详见 [specs/2026-11-remediation-plan.md](specs/2026-11-remediation-plan.md) §5）**：
+  - **Batch 4A（CI 与依赖收口）**：`ci.yml` 补全前端 `npm test` / `lint` / `typecheck`；升级 `tauri-plugin-single-instance` 至稳定版 `2`；`main.js` 开发模式放开 F12 / DevTools。
+  - **Batch 4B（后端分层解耦）**：抽离 `path_utils.rs` 打破 `service` ↔ `library_manager` 循环依赖；私有化 `db.conn` 并收口事务；清理 `db.rs` 剩余 10 处 `.filter_map` 吞错；抽离 `protocol.rs`（缩略图直接传 `(u32, u32)`）；修复 `set_config_value` 校验与 `config::db_path()`；剩余命令错误逐步统一为 `AppError`。
+  - **Batch 4C（前端大组件拆分与交互）**：拆分 `Reader.vue`（771 行）、`Bookshelf.vue`（713 行）、`ImportDialog.vue`（431 行）；集中式快捷键/弹窗栈协调器；`ObjectCard` 右键菜单上提单实例；`DirectoryView` 补渐进渲染与键盘打开；简化 `TagFields` 双向 `watch`；修复 `sidebar.js` 泄漏、`TopBar` 详情页搜索切回、`windowState.js` 双击距离。
+  - **Batch 4D（无障碍与样式收口）**：书签/搜索建议/缩略图语义按钮与 ARIA；`.app-shell .n-button` 迁入 `themeOverrides`、`100vh` 改 `flex: 1`；修正 `ObjectCard` 徽标重叠与单页进度细节；补充组件级测试。
+- **待真机冒烟（`node dev.mjs`）**：Phase 1–3 核心功能回归 + 窗口缩放/侧栏拖动/密度/分组折叠/R-18 显隐切换 FLIP 重排动画手测（清单见 `specs/2026-11-remediation-plan.md` §6）。
 
 ## 1. 当前状态
 

@@ -2,11 +2,11 @@
 
 | 项 | 内容 |
 | --- | --- |
-| 规格版本 | 2026-11 第 4 版 |
+| 规格版本 | 2026-11 第 5 版 |
 | 上游规格 | [SPEC.md](../SPEC.md) |
-| 任务状态 | **Phase 0 + Phase 1 + Phase 2 + Phase 3（含网格重排平滑动画）已完成（待真机冒烟）；Phase 4 待排期** |
-| 代码基线 | 分支 `master` @ `0247e3a` + Phase 0/1/2/3 改动（Schema v5；前端 ESLint + `checkJs` + 3 个测试套件） |
-| 已完成范围 | **Phase 0 + Phase 1 + Phase 2 + Phase 3（相对路径演进、跨盘迁移、SQL 下推、网格重排动画）—— ✅ 已落地** |
+| 任务状态 | **Phase 0 + Phase 1 + Phase 2 + Phase 3（含网格重排平滑动画与 R-18 FLIP）已提交推送（待真机冒烟）；Phase 4 待排期** |
+| 代码基线 | 分支 `master` @ `d5fd36a`（已完成 Phase 0–3 + FLIP 网格重排含 R-18 切换；Schema v5；Rust 102 项单测；前端 ESLint + `checkJs` + 3 个测试套件） |
+| 已完成范围 | **Phase 0 + Phase 1 + Phase 2 + Phase 3（相对路径演进、跨盘迁移、SQL 下推、网格重排动画与 R-18 FLIP）—— ✅ 已合入 `master`** |
 
 ---
 
@@ -137,11 +137,42 @@ flowchart LR
   - `include_r18`/标签/系列筛选下推 SQL `EXISTS`；`assemble_objects` 对 `IN (?)` 按 500 分块；消除 `verify_library` / `prepare_library_migration` / `get_object_detail` / `get_tag_values` N+1；`storage_path_taken` 改用 DB 索引+词法查找；
   - Windows `verify_library`/`apply_verify_fixes` 文件名按大小写不敏感比对，`thumbnail::thumb_prefix` 对词法规范化路径哈希；补 `collect_images` 的 `is_file()` 与 `find_thumb_cover` 的排序确定性；
   - 协议清理：`get_objects` 的 `filters` 去掉 JSON 字符串二次序列化，直接接收 `Option<HashMap<String, Vec<String>>>`。
-- **前端网格重排平滑动画（需求追加）**：新增纯计算模块 `reflow.js`（及 `reflow.test.mjs`）与 `useGridReflow.js`（`ResizeObserver` + WAAPI 合成层 FLIP 动画），接入 `Bookshelf.vue`（书架卡片/分组头随窗口或侧栏缩放、密度切换与分组折叠丝滑移动）及 `DirectoryView.vue`（缩略图网格重排）。
+- **前端网格重排平滑动画（需求追加）**：新增纯计算模块 `reflow.js`（及 `reflow.test.mjs`）与 `useGridReflow.js`（`ResizeObserver` + WAAPI 合成层 FLIP 动画），接入 `Bookshelf.vue`（书架卡片/分组头随窗口或侧栏缩放、密度切换、分组折叠与 **R-18 显隐切换** 丝滑移动；R-18 切换保留当前 `renderCount` 预算并对新显现卡片叠加同曲线纯 `opacity` 淡入，不再触发整批右出左入）及 `DirectoryView.vue`（缩略图网格重排）。
 
-### Phase 4：架构解耦、组件模块化与无障碍收尾
-- **后端**：抽离 `path_utils.rs` 打破 `service` ↔ `library_manager` 循环依赖；私有化 `Database.conn` 并暴露 `Database::transaction`；将协议解析与缩略图编排迁出 `commands.rs` 到 `protocol.rs`（直接传 `(u32, u32)`）；清理 `db.rs` 12 处 `.filter_map(ok)` 与隐式 `.unwrap_or`；升级 `tauri-plugin-single-instance` 至稳定版 `2`；修复 `set_config_value` trim 与长度上限及 `config::db_path()`。
-- **前端**：拆分 `Reader.vue`、`Bookshelf.vue`、`ImportDialog.vue`；引入集中式快捷键/弹窗栈协调器；`ObjectCard` 右键菜单上提为 `Bookshelf` 单实例；`DirectoryView` 补渐进渲染与键盘打开；`TagFields` 去除 6 个深度 `watch`；修 `sidebar.js` 监听器泄漏、`TopBar` 详情页搜索切回书架、`windowState.js` 双击距离判定；补齐语义 `<button>`/`aria-label`/`:focus-within`，`.app-shell .n-button` 迁入 `themeOverrides`，`100vh` 改 `flex: 1`，修正 `ObjectCard` 徽标重叠与单页进度口径，开发模式放开 F12/DevTools。
+### Phase 4：架构解耦、组件模块化、CI 收口与无障碍收尾（待排期）
+
+剩余待做项按风险与依赖拆为 4 个可执行批次（建议按 `4A → 4B → 4C → 4D` 顺序推进）：
+
+#### Batch 4A：CI 门禁与依赖收口（低风险、优先）
+| 目标文件 | 规划改动 |
+| --- | --- |
+| `.github/workflows/ci.yml` | 在 `build-test` 中补入前端 `npm test`、`npm run lint`、`npm run typecheck`，闭合当前 CI 只跑 `vite build` 的静态与单测缺口。 |
+| `src-tauri/Cargo.toml` | 将 `tauri-plugin-single-instance` 从 `2.0.0-rc.5` 升级至稳定版 `2`（同步更新 `Cargo.lock`）。 |
+| `frontend/src/main.js` | 全局屏蔽右键与调试快捷键改为按 `import.meta.env.DEV` 放开 F12 / DevTools，方便本地排障同时保留发布态安全边界。 |
+
+#### Batch 4B：后端分层解耦与错误/协议收口
+| 目标文件 | 规划改动 |
+| --- | --- |
+| `src-tauri/src/path_utils.rs`（新建）、`service.rs`（2,641 行）、`library_manager.rs`（895 行） | 抽离纯路径规整/相对路径转换工具函数（`strip_win_verbatim`、`normalize_path`、`normalize_lexical_key`、`is_relative_to`、`to_stored_rel_path`、`resolve_stored_path` 等），彻底打破 `service` ↔ `library_manager` 的循环依赖。 |
+| `src-tauri/src/db.rs`（1,694 行） | 私有化 `Database::conn`（移除 `pub`）并统一暴露 `Database::transaction(...)`；清理 `db.rs` 剩余 10 处 `.filter_map(Result::ok)` 与隐式 `.unwrap_or`，避免静默吞错。 |
+| `src-tauri/src/protocol.rs`（新建）、`commands.rs`（1,046 行）、`lib.rs` | 将 `mangashelf://` URL 解析、缩略图参数解码与单飞分发迁出 `commands.rs`（直接传递 `(u32, u32)` 尺寸元组），保持 `commands.rs` 纯做 IPC 适配；修复 `set_config_value` 对配置值的 trim 与长度上限校验及 `config::db_path()` 约束。 |
+| `src-tauri/src/commands.rs`、`error.rs` | 剩余仅返回 `Result<_, String>` 的写/查询命令逐步收敛为结构化 `AppError`，集中定义 IPC DTO，不再直接暴露内部 DB 行结构体。 |
+
+#### Batch 4C：前端大组件模块化与交互细修
+| 目标文件 | 规划改动 |
+| --- | --- |
+| `frontend/src/components/Reader.vue`（771 行） | 按职责拆出自由缩放/平移、双页对齐、进度条拖拽与预载/书签 composable，降低单文件状态耦合。 |
+| `frontend/src/components/Bookshelf.vue`（713 行）、`ObjectCard.vue`（192 行） | 拆出筛选/分组、多选批处理与卡片操作 composable；将 `ObjectCard.vue` 的 `n-dropdown` 右键菜单上提为 `Bookshelf.vue` 单实例共享，减少每卡独立浮层开销。 |
+| `frontend/src/components/ImportDialog.vue`（431 行） | 拆出批量队列扫描/执行逻辑，收窄弹窗组件体积。 |
+| `frontend/src/components/DirectoryView.vue`（186 行）、`TagFields.vue`（71 行） | 为 `DirectoryView.vue` 补齐大目录渐进渲染与缩略图键盘打开（Enter/Space）；简化 `TagFields.vue` 外层 + 5 类目双向 `watch` 回流逻辑。 |
+| `frontend/src/composables/useHotkeys.js`（新建）、`sidebar.js`、`TopBar.vue`、`windowState.js` | 引入集中式快捷键与弹窗栈协调器（避免阅读器/书架/弹窗 Esc 冲突）；修复 `sidebar.js` 监听器清理、`TopBar.vue` 在详情页发起搜索自动切回书架、`windowState.js` 拖拽 vs 双击距离判定。 |
+
+#### Batch 4D：无障碍、样式收口与组件测试
+| 目标文件 | 规划改动 |
+| --- | --- |
+| `DirectorySidebar.vue`、`TopBar.vue`、`DirectoryView.vue`、`ObjectCard.vue` | 书签行、搜索建议项、详情缩略图改用语义 `<button>`/`aria-label`/`:focus-within` 并补全 ARIA 角色；修正 `ObjectCard.vue` 徽标重叠与单页阅读进度展示细节。 |
+| `frontend/src/theme.js`、`styles.css`、`App.vue` | 将 `.app-shell .n-button` 等覆写规则迁入 Naive UI `themeOverrides`；视口容器从 `100vh` 收口为 `flex: 1`。 |
+| `frontend/test/*` | 补充关键交互/组件层单元测试，配合 `4A` 接入 CI。 |
 
 ---
 
@@ -152,6 +183,7 @@ flowchart LR
 2. **前端门禁**：`cd frontend && npm test && npm run lint && npm run typecheck && npx vite build` 全绿。
 3. **文档门禁**：同步更新 [接口清单](../docs/technical/接口清单.md)、[数据模型](../docs/technical/数据模型.md)、[架构与模块](../docs/technical/架构与模块.md)、[前端结构](../docs/technical/前端结构.md)、[质量与构建](../docs/technical/质量与构建.md) 与 [handoff.md](../handoff.md)。
 4. **真机冒烟（`node dev.mjs` / Tauri 实机）**：
-   - **Phase 1**：换外部封面（验证拷入对象目录为 `.thumb.<ext>` 且即时刷新）、CSP 下界面样式与图片协议正常、导入/迁移/setup 报错弹窗可见文案、编辑弹窗 `+` 与双击标签不报错、窗口右侧滚动条与最大化右上角关闭按钮可用、批量 R-18 生效。
+   - **Phase 1**：换外部封面（验证拷入对象目录为 `.cover_<8位uuid>.<ext>` 且即时刷新）、CSP 下界面样式与图片协议正常、导入/迁移/setup 报错弹窗可见文案、编辑弹窗 `+` 与双击标签不报错、窗口右侧滚动条与最大化右上角关闭按钮可用、批量 R-18 生效。
    - **Phase 2**：快速翻页/切卷/筛选无错图与卡死、导入/删除/迁移/修复途中关窗拦截生效、详情页内追加导入/修复即时刷新、关闭 R-18 时系列侧栏隐藏 R-18 分卷。
    - **Phase 3**：跨盘（如 `C:` → `D:`）迁移及模拟失败回滚、老库升级 v5 自动 `.bak-v4` 备份与相对路径验证、盘符变更场景容错、Windows 大小写差异文件校验不重复登记。
+   - **网格重排与 R-18 FLIP**：拖动窗口边框/切换侧栏折叠或拖宽/切换卡片密度/折叠系列分组时，卡片与分组头平滑移动；在平铺和系列分组视图下开关 R-18（含快速连点与向下滚动后切换），保留卡片平滑重排、新增 R-18 卡片纯淡入、`renderCount` 不跳回顶部，且开启系统 `prefers-reduced-motion` 后动画正常跳过。
