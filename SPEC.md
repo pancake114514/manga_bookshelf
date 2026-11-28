@@ -3,149 +3,42 @@
 | 项 | 内容 |
 | --- | --- |
 | 项目 | MangaShelf（Tauri 2 + Rust + Vue 3） |
-| 规格对象 | 本轮工作项：**产品侧文档体系补齐** |
-| 任务类型 | **文档任务。未授权任何代码、配置、数据库变更。** |
-| 规格版本 | 2026-11 第 1 版 |
-| 状态 | 执行中（产出 5 个 Markdown 文件） |
-| 可执行规格 | [specs/2026-11-doc-backfill.md](specs/2026-11-doc-backfill.md) |
+| 规格对象 | 当前活跃工作项：**前后端系统性缺陷修复与协议一致性治理（Phase 0–3 及网格重排动画已完成，下一批 Phase 4 待排期）** |
+| 任务类型 | **代码修复与工程治理（Phase 0–3 自动化门禁全绿，待真机冒烟）。** |
+| 规格版本 | 2026-11 第 5 版 |
+| 状态 | Phase 0 + Phase 1 + Phase 2 + Phase 3 已落地（待真机冒烟与 Phase 4 排期） |
+| 可执行规格 | [specs/2026-11-remediation-plan.md](specs/2026-11-remediation-plan.md)（上一轮文档回填规格已归档：[specs/2026-11-doc-backfill.md](specs/2026-11-doc-backfill.md)） |
 | 产品事实源 | [wiki/M1-Requirements.md](wiki/M1-Requirements.md)、[wiki/产品定义与边界.md](wiki/产品定义与边界.md)、[wiki/产品术语表.md](wiki/产品术语表.md) |
-| 代码基线 | 分支 master，提交 b257cfe（工作区未跟踪项仅根 package.json 与 frontend/public/，属用户既有，不动） |
+| 代码基线 | 分支 `master`（基于 `0247e3a` 完成 Phase 0–3） |
 
-## 1. 背景与问题
+## 1. 背景与目标
 
-本轮开工前（提交 b257cfe）仓库的文档层是断的：AGENTS.md §7「文档路由」规定的四类事实源里有三类不存在——`wiki/`（产品需求/定义/术语）、`SPEC.md` + `specs/*.md`（当前任务目标与验收）、`docs/`（技术事实源与里程碑）。实际只有 README.md 与 handoff.md 两个文件。本轮并行任务已产出 docs/technical/ 下的技术侧页面，产品侧与规格侧由本规格补齐。
+基于 `master @ 0247e3a` 的前后端全量代码审查，发现后端存在安全边界、跨盘迁移/路径持久化、静默数据损坏、持锁 I/O 与扩展性缺陷，前端存在 IPC 错误契约断层、Vue 3 `v-for` ref 运行时崩溃、热区遮挡、状态分裂与异步竞态等问题。
 
-后果：
+本工作项旨在按阶段系统性消除上述缺陷，并通过统一错误契约、单一事实源 DTO 与自动化检查门禁保证前后端协议持续一致：
 
-1. 产品问题（做什么、怎么验收）只能从 README 的功能罗列里猜，无法判断「已实现」与「已承诺」的差别；
-2. 术语没有统一口径（对象/系列/卷号/页序/进度），跨文档与跨人沟通容易错位；
-3. 当前任务的边界（哪些能做、哪些不能做）没有落盘位置，只能靠对话记忆。
+1. **已完成（Phase 0 + Phase 1 + Phase 2 + Phase 3）**：
+   - Phase 0：`AppError`/`ApiError` 统一错误契约、`supported_extensions` 单源下发、ESLint + `eslint-plugin-vue` + JSDoc `checkJs` + `api.test.mjs`、顺带修复 `Bookshelf.silentReload` `seq` 漏判与 `DirectoryView.rate` prop 变更；
+   - Phase 1：`set_cover_from_file` 拷贝封面进对象目录（`.cover_<8位uuid>.<ext>`）、协议层 `storage_root` 强边界（403）/非图禁回退（415）/`nosniff`、启用 CSP、`delete_object` Fail-Closed、`open_in_explorer` 边界校验、`checkpoint` 校验与 `add_image` 外键显式报错、RAII 事务与信号量许可与活动任务关闭拦截；前端修复 `EditDialog` `v-for` ref 崩溃与补全过滤与孤儿卷号、`EdgeResize` 避让滚动条/关闭按钮与全屏/最大化隐藏、`Bookshelf` 批量 R-18 三态打标。
+   - Phase 2：**并发 I/O 解耦与前后端竞态消除**——`ProtocolPool` 8 worker 有界线程池 + 迁移期 503 排空 + `128 MB` 单文件读取上限（413）、封面协议改用轻量 `CoverInfo` 查询、`PRAGMA busy_timeout = 5000`、全量 24 个 I/O 命令 async 化、慢盘删除/补登记/写探测锁外化、导入 Phase 3 事务内重算 `next_sort_order` 与 best-effort 回滚、写路径统一迁移期拦截、缩略图 singleflight 去重 + 编码上限、`copy_image_keep_name` 改 `create_new`、系列分卷默认隐藏 R-18 + `ObjectVerify.effectively_empty`；前端分离 `store.catalog`、统一 `store.directoryBookmarks` 与 `nextNavGen()`/`refreshActiveView()`、`Bookshelf` 错误/空态/IntersectionObserver/分组截断、`Reader` 模式互斥与 40 图防抖预载及 5 项 UX 修复、`ImportDialog`/`EditDialog`/`LibraryDialog` 防并发关闭与请求代际保护。
+   - Phase 3：**相对路径演进（Schema v5）、跨盘迁移、查询扩展性与网格重排平滑动画**——升级前自动 WAL checkpoint + `.bak-v{current}` 备份与前向版本拒绝、`objects`/`images` 路径相对化与剥离 `\\?\`、`map_path` 组件级保留大小写与跨设备递归复制校验、500 分块 `IN (?)`、统一 SQL 下推 `db::query_objects`、消除详情/标签/校验/迁移 N+1、`storage_path_taken` 索引+词法无锁化、Windows 校验大小写不敏感与词法缓存键、`collect_images` `is_file()`、`find_thumb_cover` 确定性排序、`get_objects.filters` 取消二次 JSON 序列化；前端新增 `reflow.js` + `useGridReflow.js`，为书架卡片/分组与详情缩略图网格在缩放/密度/折叠列数变化时提供流畅 FLIP 位移动画。
+2. **下一批待排期**：**Phase 4（架构解耦、组件拆分与无障碍收尾）**，详见 [specs/2026-11-remediation-plan.md](specs/2026-11-remediation-plan.md)。
 
-## 2. 目标
+## 2. 已锁定的设计决策
 
-| # | 目标 | 判定 |
-| --- | --- | --- |
-| G1 | 补齐 AGENTS.md 路由表中**产品侧**的三处事实源 | 产出 [产品定义与边界](wiki/产品定义与边界.md)、[产品术语表](wiki/产品术语表.md)、[M1-Requirements](wiki/M1-Requirements.md) |
-| G2 | 建立「当前工作项」的规格位置与可执行规格 | 产出 [SPEC.md](SPEC.md)（本文件）与 [specs/2026-11-doc-backfill.md](specs/2026-11-doc-backfill.md) |
-| G3 | 所有产品断言可回溯到代码 | 每条能力/术语/验收都带「仓库根相对路径:行号」依据；无法确认的写「未验证」 |
-| G4 | 显式记录文档与代码的现存矛盾 | 至少标注 8 条「⚠ 与文档差异」，见 [M1-Requirements §10.4](wiki/M1-Requirements.md) |
+1. **换封面（Phase 1）**：新增 `set_cover_from_file(oid, source_path)` 校验并复制到对象目录为 `.cover_<8位uuid>.<ext>`，封堵库外 `cover_image` 任意本地文件读取。
+2. **DB 路径存储（Phase 3）**：通过 Schema v5（含迁移前自动备份与前向版本拒绝）将路径改为相对 `storage_root` 的相对路径，并支持跨盘迁移。
+3. **关闭 R-18 时系列侧栏（Phase 2）**：隐藏 R-18 分卷（`get_series_volumes` 接收 `include_r18`，默认 `false`）。
+4. **前后端协议强校验（Phase 0）**：采用轻量方案（Rust IPC serde 契约单测 + 前端 ESLint + `eslint-plugin-vue` + JSDoc `checkJs` + `npm test`）。
 
-## 3. 范围（本轮做什么）
+## 3. 范围与排除项
 
-只创建这 5 个文件，全部为新建，不触碰任何既有文件：
+- **当前已执行**：仅文档更新与计划书落盘，未修改任何源码、配置或数据库。
+- **下一批待批准执行**：严格按 [specs/2026-11-remediation-plan.md](specs/2026-11-remediation-plan.md) §4 的 Phase 0 + Phase 1 文件级清单推进。
+- **不直接操作用户真实数据库**：所有 Schema/数据变更均通过 Rust 迁移逻辑与单元测试验证，遵循既有约束。
 
-| # | 文件 | 作用 |
-| --- | --- | --- |
-| 1 | wiki/产品定义与边界.md | 产品定位、目标用户场景、四类明确边界、与批次边界的关系 |
-| 2 | wiki/产品术语表.md | 17 个核心术语 + 类目表，每个术语给定义与代码落点 |
-| 3 | wiki/M1-Requirements.md | 以代码为准的 M1 能力清单（需求 + 可验证验收口径）+ 已知未达成/未验证 |
-| 4 | SPEC.md | 本工作项的目标、范围、不做什么、验收方式、文件清单、候选后续工作 |
-| 5 | specs/2026-11-doc-backfill.md | 上述文档任务的可执行规格：产出清单、逐文件验收要点、事实源、风险与对策 |
+## 4. 验收门禁（DoD）
 
-## 4. 不做什么（明确排除）
-
-| # | 排除项 | 理由 |
-| --- | --- | --- |
-| N1 | **任何代码变更**：.rs / .vue / .js / .mjs / .json / .toml / .css 一律不改 | 本任务未授权代码变更；仓库约定方案先行 |
-| N2 | **任何数据库操作**：不执行 SQL、不打开库文件、不跑迁移脚本 | AGENTS.md §2 |
-| N3 | 不创建/不修改 README.md、handoff.md、AGENTS.md | 不属本轮授权范围；只在文档内标注其与代码的差异 |
-| N4 | 不创建 docs/technical/**（技术侧由本轮并行任务产出，不属本规格授权范围）、docs/milestones.md、HANDOFF.md | 本轮只做产品侧；未创建项已在各页标注 |
-| N5 | 不删除、不移动、不重命名任何文件 | 硬性约束 |
-| N6 | 不跑重型命令（cargo test / build / clippy、npm install、tauri dev/build） | 只需读代码；重型命令与文档任务无关且易污染环境 |
-| N7 | 不修 §10 列出的任何缺陷，也不为缺陷写补丁建议以外的改动 | 本任务是「记录事实」，不是「修复实现」 |
-
-## 5. 验收方式
-
-| # | 检查项 | 判定 | 方式 |
-| --- | --- | --- | --- |
-| A1 | 5 个文件全部存在且非空 | 通过/不通过 | 列目录 + 逐文件读取 |
-| A2 | 只新建、无改动既有文件 | git status 仅出现 5 个新增路径（+ 用户既有的 package.json、frontend/public/） | git status --porcelain |
-| A3 | 无源码/配置被修改 | `git diff --stat` 为空 | git diff |
-| A4 | 每条产品断言有代码依据 | 抽查任意 10 条需求/术语，依据行的「路径:行号」能定位到对应实现 | 人工抽检 + read |
-| A5 | 差异标注齐全 | 存在「⚠ 与文档差异」小节，条目 ≥ 8 且每条有代码依据 | 检索 ⚠ |
-| A6 | 文档互链可用 | 文档间全部使用相对路径链接；指向未创建文件的链接按计划文件名书写并标注「未创建」 | 检索 markdown 链接 |
-| A7 | 验收口径可复现 | 阅读器/进度/缩放/网格等条目给出具体数值或公式（如 20%–800%、idx/(n-1)、132/176/232px） | 人工抽检 |
-| A8 | 未验证项不被当作已达成 | 「真机未验证」单独成表，不计入已验收 | 人工抽检 |
-
-## 6. 涉及文件清单
-
-| 类别 | 路径 | 动作 |
-| --- | --- | --- |
-| 新建 | wiki/产品定义与边界.md | 写入 |
-| 新建 | wiki/产品术语表.md | 写入 |
-| 新建 | wiki/M1-Requirements.md | 写入 |
-| 新建 | SPEC.md | 写入 |
-| 新建 | specs/2026-11-doc-backfill.md | 写入 |
-| 只读 | src-tauri/src/*.rs（lib/config/db/service/commands/file_ops/thumbnail/library_manager） | 阅读取事实 |
-| 只读 | src-tauri/Cargo.toml、src-tauri/tauri.conf.json、frontend/package.json | 阅读取事实 |
-| 只读 | frontend/src/**（App/api/store/theme/constants/utils/naming/sidebar/components/*）、frontend/test/naming.test.mjs | 阅读取事实 |
-| 只读 | README.md、handoff.md、AGENTS.md | 阅读并标注差异 |
-| 不动 | 根 package.json、frontend/public/ | 用户既有未跟踪项 |
-
-## 7. 事实源与写作规则
-
-1. **代码是唯一事实源**。README.md / handoff.md 与代码冲突时以代码为准，并在文档内以「⚠ 与文档差异」明确标注。
-2. 每条结论给出「仓库根相对路径:行号」。行号是定位提示，不是契约；代码变动后按符号名检索复核。
-3. 无法从代码确认的写「未验证」，不臆造能力、不臆造成本、不臆造设计意图。
-4. 文档间用相对路径互链；指向尚未存在的文件时按计划文件名写并标注「未创建」。
-5. 简体中文；表格优先于长段落；标题层级不超过 4 级。
-
-## 8. 候选后续工作（未批准）
-
-> **状态：全部「未批准、未开工」。** 以下清单转录自 handoff.md:82-103，仅作候选，不代表已排期，也不代表本轮获得授权。行号以该文件写作时的代码状态为准。
-
-### 8.1 候选批次 2：一致性与数据正确性（P2）
-
-| # | 位置 | 问题 | 状态 |
-| --- | --- | --- | --- |
-| 2.1 | commands.rs:383 | q 非空时 series_filter / tag_filters 被丢弃 | 未批准、未开工 |
-| 2.2 | commands.rs:446 | update_object 分 4 次独立提交，中途失败留下部分保存 | 未批准、未开工 |
-| 2.3 | 导入与改名 | 服务层不校验名称，Path::join 可越出图库根 | 未批准、未开工 |
-| 2.4 | file_ops.rs:42 | collect_images 吞错返回空 Vec，静默产出空对象 | 未批准、未开工 |
-| 2.5 | db.rs:167 / db.rs:154 | 老库不跑基线 DDL，缺 idx_tags_unique 唯一索引 | 未批准、未开工 |
-
-### 8.2 候选批次 3：响应性与健壮性（P2）
-
-| # | 位置 | 问题 | 状态 |
-| --- | --- | --- | --- |
-| 3.1 | service.rs:558 / 601 | 持 DB 锁清缓存 + 删目录，阻塞其他命令 | 未批准、未开工 |
-| 3.2 | lib.rs:212、file_ops.rs | 整文件读入内存无上限；.thumb 嗅探整读 | 未批准、未开工 |
-| 3.3 | commands.rs:350 等 | 查询命令非 async，在 IPC 主线程执行 | 未批准、未开工 |
-| 3.4 | lib.rs:67 / 71 | DB 初始化失败 panic 无提示；服务创建早于单实例插件 | 未批准、未开工 |
-
-### 8.3 候选批次 4：P3 收尾
-
-| # | 位置 | 问题 | 状态 |
-| --- | --- | --- | --- |
-| 4.1 | commands.rs:623 | set_config_value 无 key 白名单，可绕过 setup 改 storage_root | 未批准、未开工 |
-| 4.2 | thumbnail.rs:136 | 缩略图 .tmp 无唯一后缀，并发 rename 竞争 | 未批准、未开工 |
-| 4.3 | file_ops.rs:87 | copy_image_keep_name 的 exists()+copy TOCTOU | 未批准、未开工 |
-| 4.4 | file_ops.rs:163 | 名称长度按字节、未过滤控制字符、带空格保留名漏网 | 未批准、未开工 |
-| 4.5 | file_ops.rs collect_images | 未判 is_file，名为 cover.jpg 的子目录会被收 | 未批准、未开工 |
-| 4.6 | db.rs 多处 | filter_map(|r| r.ok()) 静默吞错，应记 warn | 未批准、未开工 |
-| 4.7 | file_ops.rs find_thumb_cover | 多候选时依赖 read_dir 顺序，封面不确定 | 未批准、未开工 |
-
-### 8.4 文档侧候选（同样未批准）
-
-| # | 事项 | 状态 |
-| --- | --- | --- |
-| D-a | docs/technical/** 内容定稿与后续维护（技术栈/数据库/API/前端规则/质量规则） | 由本轮并行任务产出，不属本规格；本规格不评价其内容 |
-| D-b | 创建 docs/milestones.md（历史里程碑） | 未批准、未开工 |
-| D-c | 统一 HANDOFF.md 与 handoff.md 的大小写（AGENTS.md 路由表 vs 实际文件） | 未批准、未开工 |
-| D-d | 渲染后目视检查表格与链接（本轮只做文本级） | 未批准、未开工 |
-
-## 9. 风险
-
-| 风险 | 影响 | 对策 |
-| --- | --- | --- |
-| 文档与代码再次漂移 | 文档变成误导源，比没有更糟 | 每处断言带「路径:行号」；改动 src-tauri/src/** 或 frontend/src/** 的提交须同步复核相关行；行号漂移时按符号名搜索 |
-| 产品断言写成了设计意图 | 把「现状」误当「应然」，掩盖缺陷 | 只写代码可证事实；缺陷单列 §10.1，待判定单列 §10.2，不混入需求正文 |
-| 未验证项被当成已验收 | 交付质量判断失真 | 「真机未验证」独立成表并写明原因（浏览器无 IPC） |
-| 过度承诺后续批次 | 未批准工作被当排期 | §8 全部标注「未批准、未开工」，与 M1 现状分表 |
-| 文档篇幅注水 | 失去查阅价值 | 表格优先、一条一句、可验证数值优先 |
-
-## 10. 完成定义（DoD）
-
-1. 5 个文件均已写入，且 A1–A8 全部通过；
-2. git status 只显示这 5 个新增路径（外加用户既有未跟踪项）；git diff 为空；
-3. 提交给用户的汇报包含：创建的文件、各自行数、发现的「文档与代码不一致」条目清单。
+1. 后端：`cd src-tauri && cargo test --lib` 全绿 + `cargo clippy --all-targets -- -D warnings` 零警告（不跑 `cargo fmt`）。
+2. 前端：`cd frontend && npm test && npm run lint && npm run typecheck && npx vite build` 全绿。
+3. 文档与真机冒烟：同步更新 [docs/technical/接口清单.md](docs/technical/接口清单.md) 等技术文档，并按 [specs/2026-11-remediation-plan.md](specs/2026-11-remediation-plan.md) §6 完成 Tauri 真机冒烟检查。

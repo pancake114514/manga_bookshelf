@@ -8,7 +8,7 @@ createApp(App).mount('#app')
 // 输入框 / 文本域保留系统菜单，便于右键粘贴等操作
 document.addEventListener('contextmenu', (e) => {
   const el = e.target
-  if (el.closest?.('input, textarea') || el.isContentEditable) return
+  if (el instanceof HTMLElement && (el.closest('input, textarea') || el.isContentEditable)) return
   e.preventDefault()
 })
 

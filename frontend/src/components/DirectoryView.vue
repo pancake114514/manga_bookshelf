@@ -1,5 +1,5 @@
 <template>
-  <main class="dir-view" v-if="detail">
+  <main ref="dirViewEl" class="dir-view" v-if="detail">
     <div class="info-bar">
       <n-button size="small" @click="back"><IconBack :size="14" /> 书架</n-button>
       <div class="info-row">
@@ -48,25 +48,25 @@
 import { computed, ref, watch } from 'vue'
 import { NButton, NRate, useMessage } from 'naive-ui'
 import { api } from '../api'
-import { store } from '../store'
+import { store, loadDirectoryBookmarks } from '../store'
 import { catLabel } from '../constants'
 import { IconBack, IconPlay, IconBookmark } from './icons'
+import { useGridReflow } from '../composables/useGridReflow'
 
 const props = defineProps({ obj: { type: Object, required: true } })
 const message = useMessage()
 const detail = computed(() => props.obj)
+const dirViewEl = ref(null)
 
-// 书签页集合：卡片右上角显示标记。
-// 侧栏切换同系列分卷时组件不重建（仅 props.obj 变化），必须随 id 重载，
-// 否则新卷会沿用上一卷的书签标记
-const bmSet = ref(new Set())
-async function loadBookmarks() {
-  try {
-    const list = await api.bookmarks(props.obj.id)
-    bmSet.value = new Set(list.map(b => b.page_idx))
-  } catch { bmSet.value = new Set() }
-}
-watch(() => props.obj.id, loadBookmarks, { immediate: true })
+// 缩略图网格随窗口/侧栏宽度变化平滑重排
+const { sync: syncThumbLayout } = useGridReflow(dirViewEl, '.thumb-card')
+watch([() => props.obj?.id, () => props.obj?.images?.length], () => {
+  syncThumbLayout()
+})
+
+// 与 DirectorySidebar 共享同一份书签状态，由 store 代际守卫同步加载
+const bmSet = computed(() => new Set(store.directoryBookmarks.map(b => b.page_idx)))
+watch(() => props.obj.id, id => loadDirectoryBookmarks(id), { immediate: true })
 
 // 封面可用性：加载失败置 false 隐藏 img；封面 URL 变化（换图）时复位重试
 const coverOk = ref(true)
@@ -98,7 +98,9 @@ async function rate(v) {
   else delete tags.rating
   try {
     await api.updateObject(props.obj.id, { tags })
-    props.obj.tags = tags        // 就地更新，界面即时生效
+    if (store.directory?.obj?.id === props.obj.id) {
+      store.directory.obj.tags = tags        // 就地更新，界面即时生效
+    }
   } catch (e) { message.error(`评分保存失败：${e?.message || e}`) }
 }
 

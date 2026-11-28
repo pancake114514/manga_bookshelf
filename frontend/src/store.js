@@ -1,5 +1,5 @@
 import { reactive } from 'vue'
-import { api } from './api'
+import { api, DEFAULT_IMAGE_EXTENSIONS } from './api'
 import { SIDEBAR_MIN, SIDEBAR_MAX } from './constants'
 
 // UI 偏好的 config 键
@@ -27,6 +27,7 @@ export const store = reactive({
   ready: false,
   bootError: null,
   storageRoot: null,
+  supportedExtensions: [...DEFAULT_IMAGE_EXTENSIONS],
 
   theme: 'dark',
   r18: false,
@@ -39,7 +40,9 @@ export const store = reactive({
   grouped: false,
 
   objects: [],
+  catalog: [],
   series: [],
+  directoryBookmarks: [],
   reloadTick: 0,
   view: { name: 'shelf' }, // shelf | directory | reader
 
@@ -59,6 +62,9 @@ export async function boot() {
   try {
     const st = await api.state()
     store.storageRoot = st.valid ? st.storage_root : null
+    if (Array.isArray(st.supported_extensions) && st.supported_extensions.length) {
+      store.supportedExtensions = st.supported_extensions
+    }
     const [theme, r18, sort, density, grouped, sbShelf, sbDir, sbWShelf, sbWDir] = await Promise.all([
       readConfig(CFG.theme), readConfig(CFG.r18),
       readConfig(CFG.sort), readConfig(CFG.density), readConfig(CFG.grouped),
@@ -89,20 +95,86 @@ export async function boot() {
   }
 }
 
-export async function refreshTagValues() {
-  store.tagValues = await api.tagValues().catch(() => ({}))
+let navGen = 0
+let bmLoadGen = 0
+
+export function nextNavGen() {
+  return ++navGen
 }
 
-// 图库元数据（标签值 + 系列）：boot() 与「设置图库目录成功后」都必须加载。
+export function isCurrentNavGen(g) {
+  return g === navGen
+}
+
+export async function refreshTagValues() {
+  try {
+    const data = await api.tagValues()
+    if (data && typeof data === 'object') store.tagValues = data
+  } catch { /* 保留已有标签值，避免瞬时失败清空筛选栏 */ }
+}
+
+// 图库元数据（标签值 + 系列 + 全局建议目录）：boot() 与「设置图库目录成功后」都必须加载。
 // 只放在 boot() 里是不够的——走 SetupGate 重新设置目录时 boot() 不会重跑，
 // 结果是筛选侧栏全空、搜索建议永不弹出（且没有任何报错）。
 export async function loadLibraryMeta() {
-  await refreshTagValues()
-  await loadSeries()
+  await Promise.all([refreshTagValues(), loadSeries(), refreshCatalog()])
 }
 
 export async function loadSeries() {
-  store.series = await api.series().catch(() => [])
+  try {
+    const list = await api.series()
+    if (Array.isArray(list)) store.series = list
+  } catch { /* 保留已有系列列表，避免瞬时失败清空建议 */ }
+}
+
+export async function refreshCatalog() {
+  try {
+    const list = await api.objects('', store.r18, {})
+    if (Array.isArray(list)) store.catalog = list
+  } catch { /* 保留已有全局目录，避免瞬时失败清空搜索建议 */ }
+}
+
+export async function loadDirectoryBookmarks(objId) {
+  const gen = ++bmLoadGen
+  if (!objId) {
+    store.directoryBookmarks = []
+    return
+  }
+  try {
+    const list = await api.bookmarks(objId)
+    if (gen === bmLoadGen && (!store.directory?.obj?.id || store.directory.obj.id === objId)) {
+      store.directoryBookmarks = Array.isArray(list) ? list : []
+    }
+  } catch { /* 保留已有书签，避免瞬时失败闪烁 */ }
+}
+
+export async function refreshActiveView() {
+  store.reloadTick++
+  await loadLibraryMeta()
+  if (store.view.name === 'directory' && store.directory?.obj?.id) {
+    const id = store.directory.obj.id
+    try {
+      const detail = await api.object(id)
+      if (store.view.name === 'directory' && store.directory?.obj?.id === id) {
+        if (detail) {
+          store.directory.obj = detail
+          await loadDirectoryBookmarks(id)
+        } else {
+          store.directory = null
+          store.directoryBookmarks = []
+          store.view = { name: 'shelf' }
+        }
+      }
+    } catch (e) {
+      if (e?.message?.includes('不存在') || e?.code === 'NOT_FOUND') {
+        if (store.view.name === 'directory' && store.directory?.obj?.id === id) {
+          store.directory = null
+          store.directoryBookmarks = []
+          store.view = { name: 'shelf' }
+        }
+      }
+    }
+  }
 }
 
 export function toggleTheme() {
@@ -113,6 +185,7 @@ export function toggleTheme() {
 export function setR18(v) {
   store.r18 = v
   api.setConfig(CFG.r18, v ? '1' : '0').catch(() => {})
+  refreshCatalog()
 }
 
 export function setSort(sort) {

@@ -4,6 +4,14 @@ pub const SUPPORTED_FORMATS: &[&str] = &[
     ".jpg", ".jpeg", ".png", ".bmp", ".webp", ".gif", ".tiff", ".tif",
 ];
 
+/// 返回不带前导点的扩展名列表，供前端文件选择对话框与后端共用同一事实源。
+pub fn supported_extensions() -> Vec<String> {
+    SUPPORTED_FORMATS
+        .iter()
+        .map(|ext| ext.trim_start_matches('.').to_string())
+        .collect()
+}
+
 pub const THUMBNAIL_SIZE: (u32, u32) = (220, 300);
 pub const GRID_THUMB_SIZE: (u32, u32) = (160, 160);
 pub const COVER_THUMB_SIZE: (u32, u32) = (180, 240);

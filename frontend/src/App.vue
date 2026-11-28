@@ -26,7 +26,7 @@
                 <DirectoryView v-else-if="store.view.name === 'directory'" :obj="store.directory.obj" />
                 <Reader v-else-if="store.view.name === 'reader'" />
               </div>
-              <ImportDialog v-model:show="store.ui.import" @done="store.reloadTick++" />
+              <ImportDialog v-model:show="store.ui.import" @done="refreshActiveView" />
               <LibraryDialog v-model:show="store.ui.library" />
             </template>
           </template>
@@ -40,7 +40,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, watchEffect } from 'vue'
 import { NConfigProvider, NMessageProvider, NDialogProvider, NSpin, NResult, NButton } from 'naive-ui'
-import { store, boot } from './store'
+import { store, boot, refreshActiveView } from './store'
 import { naiveTheme, themeOverrides, cssVars } from './theme'
 import { toggleSidebar } from './sidebar'
 import SetupGate from './components/SetupGate.vue'

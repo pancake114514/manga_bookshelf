@@ -25,6 +25,7 @@
 | 8 | 双路审查修复 | 2026-10-20 | `aed5da1`、`027760a`、`455f665`、`b67a256` | 27 项缺陷 + 24 项死代码，处理前端与后端批次 1 |
 | 9 | 页序正确性 | 2026-11-01 | `bf6347f` | 自然排序 + `MAX(sort_order)+1` |
 | 10 | 交接文档 | 2026-11-01 | `b257cfe` | `handoff.md`，交接批次 2–4 |
+| 11 | 文档回填、前端 P1–P3 与后端 P0/P1 修复 | 2026-11-10 ~ 11-11 | `2944c5b` … `0247e3a` | 补齐 `wiki`/`docs/technical`/`SPEC`，修搜索∩筛选、单事务更新、名称/库根/配置白名单安全校验、Schema v4 老库迁移（测试 66 → 74） |
 
 ## 2. 阶段 1：Python + PyQt6 单体（2026-03-25 ~ 04-09）
 
@@ -166,7 +167,9 @@
 | 2026-09-26 | 40 | `77ed2f7` 库校验 +4 |
 | 2026-09-27 | 53 | `3b962f0` 详情侧栏/分卷查询 |
 | 2026-09-27 | 54 | `732bfc4` 系列下拉与自动卷号 + 系列 prune |
-| 2026-11-01 | **66** | 当前值（`#[test]` 实测：db 4 / service 32 / commands 5 / file_ops 10 / thumbnail 6 / library_manager 9） |
+| 2026-11-01 | **66** | 交接基线（`b257cfe`） |
+| 2026-11-11 | **71** | `874eb45` P0 安全修复 +5（名称越界/库外删除/配置白名单） |
+| 2026-11-11 | **74** | `ce9cc4c` P1 一致性修复 +3（v4 迁移/搜索∩筛选/冲突回滚）；分布：db 5 / service 38 / commands 6 / file_ops 10 / thumbnail 6 / library_manager 9 |
 
 前端只有 `frontend/test/naming.test.mjs` 一份（12 个 `check`），且不入 CI。
 
@@ -178,7 +181,7 @@
 | `handoff.md` | 存在（110 行） | 小写文件名；`AGENTS.MD` 路由表写作 `HANDOFF.md` |
 | `AGENTS.MD` | 存在但不入库 | `.gitignore:48-49` 显式忽略 `agents.md` 与 `AGENTS.md` 两个名字 |
 | `docs/` | 2026-11 本批新建 | `docs/technical/` 6 篇 + 本页；此前 `docs/` 完全不存在 |
-| `wiki/`、`SPEC.md`、`specs/` | 2026-11 同批新建 | `AGENTS.MD` §7 路由表指向它们：`wiki/` 3 篇（M1-Requirements / 产品定义与边界 / 产品术语表）、`SPEC.md` 151 行、`specs/2026-11-doc-backfill.md`。审计开始时这四处均不存在 |
+| `wiki/`、`SPEC.md`、`specs/` | 存在 | `wiki/` 3 篇、`SPEC.md`、`specs/2026-11-doc-backfill.md`、`specs/2026-11-remediation-plan.md` |
 | `design/` | 存在 | 6 个文件：3 份风格 demo（bookshelf/liquid-glass/swiss）+ 深/浅主题截图 + style-compare |
 | `assets/` | 存在 | `icon.png`、`check.svg`、`HarmonyOS_Sans_SC_Medium.ttf`（未在 `tauri.conf.json` 或 CSS 引用） |
 

@@ -37,8 +37,8 @@ pub(crate) fn natural_key(name: &str) -> (Vec<NatSeg>, String) {
     (keys, lowered)
 }
 
-/// 收集目录中所有支持格式的图片，按自然顺序升序排列。
-/// 以 '.' 开头的隐藏文件不收集。
+/// 收集目录中所有支持格式的图片文件，按自然顺序升序排列。
+/// 以 '.' 开头的隐藏文件及子目录不收集。
 pub fn collect_images(directory: &str) -> Result<Vec<String>, String> {
     let mut result = Vec::new();
     // 读目录失败必须上抛：吞成空列表会让上层"成功导入 0 张"并建出空对象
@@ -46,6 +46,7 @@ pub fn collect_images(directory: &str) -> Result<Vec<String>, String> {
         .map_err(|e| format!("读取目录失败（{directory}）：{e}"))?;
     let mut names: Vec<String> = entries
         .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
         .filter_map(|e| e.file_name().to_str().map(|s| s.to_string()))
         .filter(|n| !n.starts_with('.'))
         .filter(|n| is_supported_image(n))
@@ -62,9 +63,8 @@ pub fn collect_images(directory: &str) -> Result<Vec<String>, String> {
     Ok(result)
 }
 
-/// 扫描存储目录，返回下一个可用序号（已有文件最大序号 + 1，从 1 开始）。
-/// 只识别形如 000001.ext 的文件名（纯数字部分）。
 /// 将图片复制到存储目录，保留原文件名；目标已存在时在扩展名前加 (1)、(2)… 递增。
+/// 使用 OpenOptions::create_new 原子占位消除 TOCTOU 竞态，复制失败清理残余文件。
 /// 返回 (filename, dest_path)，失败返回 None。
 pub fn copy_image_keep_name(src_path: &str, storage_obj_dir: &str) -> Option<(String, String)> {
     let _ = fs::create_dir_all(storage_obj_dir);
@@ -76,23 +76,42 @@ pub fn copy_image_keep_name(src_path: &str, storage_obj_dir: &str) -> Option<(St
     };
 
     let mut n: i64 = 0;
-    let (filename, dest) = loop {
+    let (filename, dest_path, mut dst_file) = loop {
         let fname = if n == 0 {
             orig.clone()
         } else {
             format!("{stem}({n}){ext}")
         };
         let dest = Path::new(storage_obj_dir).join(&fname);
-        if !dest.exists() {
-            break (fname, dest.to_string_lossy().to_string());
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+        {
+            Ok(f) => break (fname, dest, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                n += 1;
+            }
+            Err(e) => {
+                log::warn!("创建目标图片文件失败: {e} | {}", dest.display());
+                return None;
+            }
         }
-        n += 1;
     };
 
-    match fs::copy(src_path, &dest) {
-        Ok(_) => Some((filename, dest)),
+    let mut src_file = match fs::File::open(src_path) {
+        Ok(f) => f,
+        Err(e) => {
+            log::warn!("打开源图片失败: {e} | {src_path}");
+            let _ = fs::remove_file(&dest_path);
+            return None;
+        }
+    };
+    match std::io::copy(&mut src_file, &mut dst_file) {
+        Ok(_) => Some((filename, dest_path.to_string_lossy().to_string())),
         Err(e) => {
             log::warn!("图片复制失败: {e} | {src_path}");
+            let _ = fs::remove_file(&dest_path);
             None
         }
     }
@@ -100,9 +119,10 @@ pub fn copy_image_keep_name(src_path: &str, storage_obj_dir: &str) -> Option<(St
 
 /// 扫描目录，返回封面缩略图文件（.thumb 文件，如 ".thumb.jpg" / ".thumb.webp"）。
 /// 约定：文件名以 ".thumb" 开头即为封面候选，不进入正文（collect_images 的
-/// 隐藏文件过滤天然跳过它们）。无扩展名的 ".thumb" 按魔数识别。
+/// 隐藏文件过滤天然跳过它们）。无扩展名的 ".thumb" 按魔数识别，按自然顺序确定选择首个合法候选项。
 pub fn find_thumb_cover(directory: &str) -> Option<String> {
     let entries = fs::read_dir(directory).ok()?;
+    let mut candidates: Vec<(String, std::path::PathBuf)> = Vec::new();
     for entry in entries.filter_map(|e| e.ok()) {
         let name = match entry.file_name().to_str() {
             Some(n) => n.to_string(),
@@ -115,25 +135,40 @@ pub fn find_thumb_cover(directory: &str) -> Option<String> {
         if !path.is_file() {
             continue;
         }
+        candidates.push((name, path));
+    }
+    candidates.sort_by_key(|a| natural_key(&a.0));
+
+    for (name, path) in candidates {
         let lower = name.to_lowercase();
         if is_supported_image(&lower) {
             // .thumb.jpg / .thumb.webp 等常规扩展名形态
             return Some(path.to_string_lossy().to_string());
         }
-        // 无扩展名（.thumb）或非扩展名形态（.thumbXXX）：嗅探魔数
+        // 无扩展名（.thumb）或非扩展名形态（.thumbXXX）：只读前 12 字节嗅探魔数
         if !lower[6..].starts_with('.') {
-            if let Ok(data) = fs::read(&path) {
-                if sniff_image_format(&data).is_some() {
-                    return Some(path.to_string_lossy().to_string());
-                }
+            if let Ok(Some(_)) = sniff_image_file(&path) {
+                return Some(path.to_string_lossy().to_string());
             }
         }
     }
     None
 }
 
-/// 按魔数识别图片格式（jpeg/png/gif/bmp/webp），非图片返回 None。
-fn sniff_image_format(data: &[u8]) -> Option<&'static str> {
+/// 读取文件前 12 字节按魔数识别图片格式，避免整文件读入内存。
+pub(crate) fn sniff_image_file(path: &Path) -> Result<Option<&'static str>, String> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)
+        .map_err(|e| format!("读取文件失败（{}）：{e}", path.display()))?;
+    let mut buf = [0u8; 12];
+    let n = file
+        .read(&mut buf)
+        .map_err(|e| format!("读取文件头失败（{}）：{e}", path.display()))?;
+    Ok(sniff_image_format(&buf[..n]))
+}
+
+/// 按魔数识别图片格式（jpeg/png/gif/bmp/webp/tiff），非图片返回 None。
+pub(crate) fn sniff_image_format(data: &[u8]) -> Option<&'static str> {
     if data.starts_with(b"\xff\xd8\xff") {
         return Some("jpeg");
     }
@@ -149,6 +184,10 @@ fn sniff_image_format(data: &[u8]) -> Option<&'static str> {
     // RIFF....WEBP（需要完整 12 字节头）
     if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
         return Some("webp");
+    }
+    // TIFF：小端 II*\0 或大端 MM\0*
+    if data.starts_with(b"II\x2a\x00") || data.starts_with(b"MM\x00\x2a") {
+        return Some("tiff");
     }
     None
 }
@@ -367,7 +406,40 @@ mod tests {
         assert_eq!(sniff_image_format(b"GIF89a......"), Some("gif"));
         assert_eq!(sniff_image_format(b"RIFF\x00\x00\x00\x00WEBPVP8 "), Some("webp"));
         assert_eq!(sniff_image_format(b"BM\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"), Some("bmp"));
+        assert_eq!(sniff_image_format(b"II\x2a\x00\x08\x00\x00\x00"), Some("tiff"));
+        assert_eq!(sniff_image_format(b"MM\x00\x2a\x00\x00\x00\x08"), Some("tiff"));
         assert_eq!(sniff_image_format(b"random text data here!!"), None);
         assert_eq!(sniff_image_format(b"\xff"), None, "过短输入");
+    }
+
+    #[test]
+    fn sniff_image_file_reads_header_only_and_rejects_disguised_text() {
+        let d = tmp("sniffile");
+        let real = d.join("real.jpg");
+        mk_img(&d, "real.jpg");
+        assert_eq!(sniff_image_file(&real).unwrap(), Some("jpeg"));
+
+        let fake = d.join("fake.jpg");
+        fs::write(&fake, b"this is actually plain text pretending to be jpeg").unwrap();
+        assert_eq!(sniff_image_file(&fake).unwrap(), None);
+    }
+
+    #[test]
+    fn collect_images_ignores_subdirectories_with_image_extension() {
+        let d = tmp("imgdir");
+        mk_img(&d, "page01.png");
+        fs::create_dir_all(d.join("cover.jpg")).unwrap();
+        let imgs = collect_images(d.to_str().unwrap()).unwrap();
+        assert_eq!(imgs.len(), 1);
+        assert!(imgs[0].ends_with("page01.png"));
+    }
+
+    #[test]
+    fn find_thumb_cover_is_deterministic_across_multiple_candidates() {
+        let d = tmp("multithumb");
+        mk_img(&d, ".thumb_z.jpg");
+        mk_img(&d, ".thumb_a.jpg");
+        let chosen = find_thumb_cover(d.to_str().unwrap()).unwrap();
+        assert!(chosen.ends_with(".thumb_a.jpg"), "应确定性选中自然序首个封面: {chosen}");
     }
 }

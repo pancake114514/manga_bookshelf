@@ -1,5 +1,6 @@
 <template>
-  <n-modal v-model:show="show" preset="card" title="编辑对象信息" style="width: 560px;">
+  <n-modal v-model:show="show" preset="card" title="编辑对象信息" style="width: 560px;"
+           :mask-closable="!saving" :closable="!saving" :close-on-esc="!saving">
     <div class="form">
       <div class="field-label">对象名称</div>
       <n-input v-model:value="name" placeholder="输入对象名称" />
@@ -12,11 +13,11 @@
           <template v-for="(t, i) in tagDrafts[cat]" :key="i">
             <n-auto-complete
               v-if="editing.cat === cat && editing.index === i"
-              ref="editInput"
+              :ref="setEditInput"
               v-model:value="editing.value"
               size="small"
               class="tag-edit-input"
-              :options="suggestions(cat)"
+              :options="suggestions(cat, editing.value)"
               @select="v => commitEdit(cat, v)"
               @keyup.enter="onEditEnter"
               @keyup.esc="cancelEdit"
@@ -32,11 +33,11 @@
                失焦或提交后自动收回 -->
           <n-auto-complete
             v-if="addingCat === cat"
-            ref="addInput"
+            :ref="setAddInput"
             v-model:value="inputVals[cat]"
             size="small"
             class="tag-add-input"
-            :options="suggestions(cat)"
+            :options="suggestions(cat, inputVals[cat])"
             placeholder="输入新标签，回车提交"
             @select="v => addTag(cat, v)"
             @keyup.enter="onAddEnter($event, cat)"
@@ -58,7 +59,8 @@
                 @update:value="onSeriesChange" />
 
       <div class="field-label">卷号 <span class="hint-inline">选中系列后自动预填下一可用卷号，可修改</span></div>
-      <n-input-number v-model:value="volume" :min="1" placeholder="留空表示无卷号"
+      <n-input-number v-model:value="volume" :min="1" :disabled="!hasSeries"
+                      :placeholder="hasSeries ? '留空表示无卷号' : '请先选择系列'"
                       button-placement="both" clearable class="volume-input" />
 
       <div class="r18-row">
@@ -69,7 +71,7 @@
 
     <template #footer>
       <div class="footer">
-        <n-button @click="show = false">取消</n-button>
+        <n-button :disabled="saving" @click="show = false">取消</n-button>
         <n-button type="primary" :loading="saving" @click="save">确定</n-button>
       </div>
     </template>
@@ -110,12 +112,15 @@ const saving = ref(false)
 const imeComposing = e => e.isComposing || e.keyCode === 229
 
 // 添加入口：+ 号标签点击展开为输入框（自动聚焦），提交或失焦后收回；
-// 任一时刻只有一个分类的添加框处于展开态
+// 任一时刻只有一个分类的添加框处于展开态。使用函数式 ref 避免 v-for 产生数组。
 const addingCat = ref(null)
-const addInput = ref(null)
+let addInputEl = null
+function setAddInput(el) {
+  addInputEl = el || null
+}
 function startAdd(cat) {
   addingCat.value = cat
-  nextTick(() => addInput.value?.focus())
+  nextTick(() => addInputEl?.focus?.())
 }
 
 // 添加新标签：选中建议或回车提交自由文本；去重、上限 20
@@ -132,12 +137,15 @@ function onAddEnter(e, cat) {
 }
 
 // 双击编辑：回车/失焦/选建议提交，Esc 取消；清空提交视为取消（删除走 X）；
-// 提交值与其他标签重名时合并（删掉被编辑的）。任一时刻只有一个编辑框，单一 ref 即可
+// 提交值与其他标签重名时合并（删掉被编辑的）。使用函数式 ref 避免 v-for 产生数组。
 const editing = ref({ cat: null, index: -1, value: '' })
-const editInput = ref(null)
+let editInputEl = null
+function setEditInput(el) {
+  editInputEl = el || null
+}
 function startEdit(cat, i) {
   editing.value = { cat, index: i, value: tagDrafts.value[cat][i] }
-  nextTick(() => editInput.value?.focus())
+  nextTick(() => editInputEl?.focus?.())
 }
 function commitEdit(cat, selected) {
   const { cat: ec, index, value } = editing.value
@@ -157,33 +165,49 @@ function onEditEnter(e) {
   commitEdit(editing.value.cat)
 }
 
+const hasSeries = computed(() => !!(seriesName.value ?? '').toString().trim())
+
 // 系列下拉选项（来自已有系列）；tag 模式允许输入创建新系列
 const seriesOptions = computed(() => (store.series || [])
   .filter(s => s.name)
   .map(s => ({ label: s.name, value: s.name })))
 
 // 选中系列后预填下一可用卷号：已有系列 = 现有最大卷号 + 1（排除自身当前卷，
-// 重编辑不串号）；新系列 = 1。清空系列时连带清空卷号（卷号语义上属于系列）
+// 重编辑不串号，且包含 R-18 分卷以防隐藏卷号冲突）；新系列 = 1。清空系列时连带清空卷号。
+let seriesReqGen = 0
 async function onSeriesChange(val) {
+  const gen = ++seriesReqGen
   const name = (val ?? '').toString().trim()
   if (!name) { volume.value = null; return }
   const s = (store.series || []).find(x => x.name === name)
   if (!s) { volume.value = 1; return }
-  // 请求期间用户可能已手动改卷号：仅当值未被改动时才回填，尊重用户输入
+  // 请求期间用户可能已手动改卷号、切系列或关闭弹窗：仅在上下文仍匹配时才回填
   const snapshot = volume.value
   try {
-    const vols = await api.seriesVolumes(s.id)
+    const vols = await api.seriesVolumes(s.id, true)
+    if (gen !== seriesReqGen || !props.show) return
+    if ((seriesName.value ?? '').toString().trim() !== name) return
     if (volume.value !== snapshot) return
     const own = s.id === props.obj.series_id ? props.obj.volume : null
     const nums = vols.map(v => v.volume).filter(v => v != null && v !== own)
     volume.value = nums.length ? Math.max(...nums) + 1 : 1
   } catch {
-    if (volume.value === snapshot) volume.value = 1
+    if (
+      gen === seriesReqGen &&
+      props.show &&
+      (seriesName.value ?? '').toString().trim() === name &&
+      volume.value === snapshot
+    ) {
+      volume.value = 1
+    }
   }
 }
 
 watch(() => props.show, v => {
-  if (!v || !props.obj) return
+  if (!v || !props.obj) {
+    seriesReqGen++
+    return
+  }
   name.value = props.obj.name || ''
   r18.value = !!props.obj.tags?.r18
   rating.value = Number(props.obj.tags?.rating?.[0] || 0)
@@ -197,10 +221,13 @@ watch(() => props.show, v => {
   addingCat.value = null
 })
 
-function suggestions(cat) {
+function suggestions(cat, query = '') {
   const all = store.tagValues[cat] || []
   const cur = tagDrafts.value[cat] || []
-  return all.filter(v => !cur.includes(v)).map(v => ({ label: v, value: v }))
+  const q = (query ?? '').toString().trim().toLowerCase()
+  return all
+    .filter(v => !cur.includes(v) && (!q || v.toLowerCase().includes(q)))
+    .map(v => ({ label: v, value: v }))
 }
 
 async function save() {
@@ -211,13 +238,14 @@ async function save() {
     for (const cat of CATS) if (tagDrafts.value[cat]?.length) tags[cat] = tagDrafts.value[cat]
     if (rating.value) tags.rating = [String(rating.value)]
     tags.r18 = r18.value
-    // 系列名：空串转 null（清除）；卷号：空转 null（清除）。始终携带，保证幂等
+    // 系列名：空串转 null（清除）；无系列时强制清空卷号
     const sn = (seriesName.value ?? '').toString().trim()
+    const effectiveVol = sn && volume.value != null ? Number(volume.value) : null
     await api.updateObject(props.obj.id, {
       name: name.value.trim(),
       tags,
       series_name: sn || null,
-      volume: volume.value == null ? null : Number(volume.value),
+      volume: effectiveVol,
     })
     if (sn) loadSeries()   // 新建系列后刷新下拉列表
     message.success('已保存')

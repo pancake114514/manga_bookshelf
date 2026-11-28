@@ -62,7 +62,7 @@
 <script setup>
 import { ref, computed, watch } from 'vue'
 import { api } from '../api'
-import { store } from '../store'
+import { store, nextNavGen, isCurrentNavGen } from '../store'
 import { sidebarWidth, toggleSidebar, startSidebarDrag } from '../sidebar'
 import { readProgressPct } from '../utils'
 import { IconBookmark, IconFolder, IconChevronLeft, IconChevronRight } from './icons'
@@ -75,25 +75,19 @@ const collapsed = computed(() => store.ui.sidebar.directory)
 const width = computed(() => sidebarWidth('directory'))
 
 const vols = ref([])
-const bookmarks = ref([])
+// 与 DirectoryView 共享同一份书签状态，避免重复 IPC 请求与同步撕裂
+const bookmarks = computed(() => store.directoryBookmarks)
 
-// 代际守卫：换卷时旧请求可能晚到，直接回写会让新卷显示上一卷的书签/分卷
+// 代际守卫：换卷或切换 R-18 时旧请求可能晚到，直接回写会让新卷显示旧分卷列表
 let loadGen = 0
-watch(() => props.obj.id, load, { immediate: true })
+watch([() => props.obj?.series_id, () => store.r18], load, { immediate: true })
 
 async function load() {
   const my = ++loadGen
   vols.value = []
-  bookmarks.value = []
   const o = props.obj
-  if (!o) return
-  // 加载失败进控制台告警而非静默吞掉（否则表现为侧栏内容无声消失，无法诊断）
-  const bms = await api.bookmarks(o.id)
-    .catch(e => { console.warn('[详情侧栏] 书签加载失败:', e); return [] })
-  if (my !== loadGen) return
-  bookmarks.value = bms
-  if (!o.series_id) return
-  const vs = await api.seriesVolumes(o.series_id)
+  if (!o?.series_id) return
+  const vs = await api.seriesVolumes(o.series_id, store.r18)
     .catch(e => { console.warn('[详情侧栏] 分卷加载失败:', e); return [] })
   if (my !== loadGen) return
   vols.value = vs
@@ -103,11 +97,13 @@ const progressPct = computed(() => readProgressPct(props.obj))
 
 // 跳转同系列其他卷：整册详情载入后替换 store.directory（保持 directory 视图）
 async function openVol(v) {
+  const g = nextNavGen()
   try {
     const detail = await api.object(v.id)
+    if (!isCurrentNavGen(g)) return
     store.directory = { obj: detail }
   } catch (e) {
-    message.error(e.message || String(e))
+    if (isCurrentNavGen(g)) message.error(e.message || String(e))
   }
 }
 

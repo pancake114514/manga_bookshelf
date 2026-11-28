@@ -38,10 +38,10 @@
 | --- | --- | --- | --- |
 | R-FILTER-01 | 关键词搜索覆盖对象名、标签值、系列名 | 后端单条 SQL：o.name / t.value / s.name 三处 LIKE；通配符（反斜杠/百分号/下划线）在进入 LIKE 前已转义；大小写不敏感由 SQLite LIKE 决定 | src-tauri/src/db.rs:574-602 |
 | R-FILTER-02 | 搜索输入防抖，不逐字请求 | 输入 200ms 后才写入 store.keyword 并触发查询 | frontend/src/components/TopBar.vue:66-67 |
-| R-FILTER-03 | 搜索建议标注命中类别，作者与系列优先，最多 8 条 | 建议来自标签值聚合（排除 r18）+ 系列名；按「作者(0) → 系列(1) → 其他(2)」排序后截断 8 条；点击建议即以该词搜索 | frontend/src/components/TopBar.vue:70-93 |
+| R-FILTER-03 | 搜索建议标注命中类别，作者与系列优先，最多 8 条 | 建议来自标签值聚合（排除 r18）、系列名与对象名（按值去重）；按「作者(0) → 系列(1) → 其他(2)」排序后截断 8 条；点击建议即以该词搜索 | frontend/src/components/TopBar.vue:70-101 |
 | R-FILTER-04 | 标签类目多选筛选：类目内 OR、类目间 AND | 同一类目勾选多个值取并集；不同类目之间取交集 | src-tauri/src/db.rs:978-1002 |
-| R-FILTER-05 | 评分筛选语义为「N 星及以上」 | 点第 N 颗星 → filters.rating = [N, N+1, …, 5]；再点同一星级清除 | frontend/src/components/TagSidebar.vue:80-95 |
-| R-FILTER-06 | 系列筛选可与标签筛选组合 | filters 里 series 键走系列名查询（SQL IN），其余键在内存里再按标签过滤 | src-tauri/src/commands.rs:360-391、src-tauri/src/service.rs:143-158 |
+| R-FILTER-05 | 评分筛选语义为「N 星及以上」 | 点第 N 颗星 → filters.rating = [N, N+1, …, 5]；再点同一星级清除 | frontend/src/components/TagSidebar.vue:90-104 |
+| R-FILTER-06 | 系列/标签筛选可与关键词搜索组合 | `q` 非空走 `search_objects_filtered`，与系列名（SQL/内存交集）和标签筛选组合过滤 | src-tauri/src/commands.rs:383-392、src-tauri/src/service.rs:149-195 |
 | R-FILTER-07 | R-18 默认隐藏，开关可显示 | 后端 include_r18 默认 false，r18 对象在组装阶段被剔除；侧栏开关持久化键 ui_r18（存 '1'/'0'） | src-tauri/src/commands.rs:357、src-tauri/src/db.rs:531-537、frontend/src/store.js:108-111 |
 | R-FILTER-08 | 筛选状态有可见反馈，可一键清除 | 工具栏显示「共 N 个对象（R-18 已隐藏）· 搜索「词」」；任一筛选存在时出现「清除全部筛选」 | frontend/src/components/Bookshelf.vue:4-6、frontend/src/components/TagSidebar.vue:45-47、72-73 |
 
@@ -95,7 +95,7 @@
 | 编号 | 需求 | 验收标准（可验证口径） | 依据 |
 | --- | --- | --- | --- |
 | R-IMPORT-01 | 四种导入方式 | 新建目录 / 导入文件夹到已有目录 / 导入图片文件到已有目录 / 批量多选文件夹各建一个对象 | frontend/src/components/ImportDialog.vue:4-16 |
-| R-IMPORT-02 | 对象名合法性在导入前校验 | 非空；长度 ≤ 200（当前按字节计，见 §10.1 第 13 条）；不含反斜杠、正斜杠、冒号、星号、问号、双引号、尖括号、竖线共九个非法字符；非 Windows 保留名（CON/PRN/AUX/NUL/COM0-9/LPT0-9）；不以点或空格开头/结尾。失败显示具体原因并中止 | src-tauri/src/file_ops.rs:158-194、frontend/src/components/ImportDialog.vue:331-334 |
+| R-IMPORT-02 | 对象名合法性在导入前校验 | 非空；长度 ≤ 200（按字符数 `chars().count()` 计）；不含控制字符及 `\ / : * ? " < > |` 共九个非法字符；非 Windows 保留名（先 trim 空格/点覆盖 `CON .txt`）；不以点或空格开头/结尾。服务层同样强制校验 | src-tauri/src/file_ops.rs:157-204、src-tauri/src/service.rs:804 |
 | R-IMPORT-03 | 从文件夹名解析命名规则并预填 | 规则：可选数字编号前缀 + 可选圆括号 CM 段 + 可选方括号作者段 + 本名，兼容全角括号；对象名 = 去掉编号前缀的全名，cm/author 进标签且不覆盖已填值 | frontend/src/naming.js:1-56、frontend/src/components/ImportDialog.vue:198-210 |
 | R-IMPORT-04 | 只导入受支持的图片格式，跳过隐藏文件 | 支持 .jpg .jpeg .png .bmp .webp .gif .tiff .tif；以点开头的文件不计入正文 | src-tauri/src/config.rs:3-5、src-tauri/src/file_ops.rs:42-64 |
 | R-IMPORT-05 | 保留原文件名；重名时加 (n) 递增 | 首次为原名，之后 名(1).ext、名(2).ext…；多扩展名只按最后一段处理（archive.tar.gz → archive.tar(1).gz） | src-tauri/src/file_ops.rs:70-100 |
@@ -125,10 +125,10 @@
 | R-MAINT-12 | 缩略图缓存键含生成器版本与源指纹 | 版本参与哈希（算法升级即全量失效）；mtime（纳秒）+ size 参与文件名（源图被替换即失效）；先写 .tmp 再 rename | src-tauri/src/thumbnail.rs:20-49、135-144 |
 | R-MAINT-13 | 缩略图生成应用 EXIF 方向 | 解码时读取 orientation 并 apply，手机竖拍不再旋转错误 | src-tauri/src/thumbnail.rs:91-100 |
 | R-MAINT-14 | 缩略图生成并发受限，不抢占 UI 线程 | 未命中缓存的重活受信号量限制为 2 并发；缓存命中不占许可；协议处理放在后台线程（异步协议） | src-tauri/src/lib.rs:18-58、88-133 |
-| R-MAINT-15 | 删除对象：清缓存、删记录、级联、可选删文件，失败只告警 | 顺序：清该对象缩略图缓存 → 删对象行（tags/images/bookmarks 级联）→ 清空系列 → 若 delete_files 且目录不与别的对象共享则物理删除；共享/占用只返回 warning，不回滚 DB 删除 | src-tauri/src/service.rs:555-616 |
-| R-MAINT-16 | 删除进行中拦截退出 | 删除计数 > 0 时关闭窗口需二次确认（「正在删除，确定退出吗？」），确认后才放行 | src-tauri/src/commands.rs:520-546、src-tauri/src/lib.rs:160-207 |
-| R-MAINT-17 | 单实例运行 | 注册为第一个插件；二次启动唤起已有窗口（show + unminimize + set_focus）后新进程退出 | src-tauri/src/lib.rs:75-84 |
-| R-MAINT-18 | 数据库版本化迁移，DDL 与版本号同事务 | 全新库执行基线 DDL 后置 user_version=1；老库只置版本不重建表；v2 加 series、v3 加 bookmarks，每步 DDL 与 PRAGMA 同事务提交 | src-tauri/src/db.rs:213-264、108-190 |
+| R-MAINT-15 | 删除对象：清缓存、删记录、级联、可选删文件，失败只告警 | 顺序：清该对象缩略图缓存 → 删对象行（tags/images/bookmarks 级联）→ 清空系列 → 若 delete_files 且目录在库根内且不与别的对象共享则物理删除；库外/共享/占用只返回 warning，不回滚 DB 删除 | src-tauri/src/service.rs:664-730 |
+| R-MAINT-16 | 删除进行中拦截退出 | 删除计数 > 0 时关闭窗口需二次确认（「正在删除，确定退出吗？」），确认后才放行 | src-tauri/src/commands.rs:513-537、src-tauri/src/lib.rs:155-201 |
+| R-MAINT-17 | 单实例运行 | 在 `Builder::build()` 阶段完成单实例判重后再初始化服务；二次启动唤起已有窗口（show + unminimize + set_focus）后新进程退出 | src-tauri/src/lib.rs:67-79、211-219 |
+| R-MAINT-18 | 数据库版本化迁移，DDL 与版本号同事务 | 全新库执行基线 DDL 后置 user_version=1；老库只置版本不重建表；v2 加 series、v3 加 bookmarks、v4 幂等补齐基线索引/去重与清理孤儿行，每步 DDL 与 PRAGMA 同事务提交 | src-tauri/src/db.rs:108-206、234-281 |
 | R-MAINT-19 | 在系统中定位对象目录 | 取 storage_path，目录不存在 → 「目录不存在：{path}」；成功则 reveal_item_in_dir | src-tauri/src/commands.rs:771-789 |
 
 ## 8. 外观与窗口（R-UI）
@@ -149,7 +149,7 @@
 
 | 状态 | 数量 | 说明 |
 | --- | --- | --- |
-| 代码存在 + 后端单测覆盖 | 66 项单测（db 4 / service 32 / commands 5 / file_ops 10 / thumbnail 6 / library_manager 9） | 统计口径：src-tauri/src 下 #[test] 数量 |
+| 代码存在 + 后端单测覆盖 | **74 项**单测（db 5 / service 38 / commands 6 / file_ops 10 / thumbnail 6 / library_manager 9） | 统计口径：src-tauri/src 下 `#[test]` 数量 |
 | 代码存在 + 前端单测覆盖 | 12 项断言（naming.test.mjs，已实跑 ALL PASS） | frontend/test/naming.test.mjs:18-67 |
 | 代码存在但未真机验证 | 见 §10 第 19 条 | 需 Tauri 运行时，浏览器无 IPC |
 | 已知缺陷（未修） | 见 §10 第 1–14 条 | 来自 handoff.md 批次 2–4 |
@@ -157,33 +157,35 @@
 
 ## 10. 已知未达成 / 未验证
 
-### 10.1 已知缺陷（代码可证，未修）
+### 10.1 已知缺陷与修复进展
 
-| # | 现象 | 依据 | 影响 |
+> 注：原 14 条中的第 1–5、9–10、13 条已于 `874eb45` / `ce9cc4c` 修复；2026-11-28 全量代码审查识别的完整前后端缺陷及排期见 [2026-11-remediation-plan.md](../specs/2026-11-remediation-plan.md)。
+
+| # | 现象 | 依据 | 状态 / 影响 |
 | --- | --- | --- | --- |
-| 1 | 关键词搜索时系列/标签筛选被整体丢弃：q 非空只走 search_objects | src-tauri/src/commands.rs:383-391 | 搜索框与侧栏筛选同时使用时结果忽略筛选，用户以为筛选生效 |
-| 2 | 编辑对象分 4 次独立提交（系列/名称/标签/封面），中途失败留下部分保存 | src-tauri/src/commands.rs:452-471 | 与「整单不落库」的注释承诺不符 |
-| 3 | 服务层不校验对象名，IPC 可绕过前端校验；Path::join 未断言仍在图库根内 | src-tauri/src/service.rs:685-704、646-651 | 名称含 .. 时可写到库外；叠加删除会误删库外目录 |
-| 4 | collect_images 读目录失败返回空 Vec（无 Result） | src-tauri/src/file_ops.rs:42-47 | 无权限/网络盘断开时导入继续，产出 0 图「导入成功」 |
-| 5 | 老库（user_version=0 且已有 objects）不执行基线 DDL，缺唯一索引 idx_tags_unique | src-tauri/src/db.rs:222-246、150-155 | 历史库重复标签无法被约束拦截 |
-| 6 | 删除对象持 DB 锁执行清缓存 + remove_dir_all | src-tauri/src/service.rs:565-616 | 大目录/机械盘时其他命令被堵住数秒 |
-| 7 | 协议层读文件整入内存且无大小上限；.thumb 嗅探也整读 | src-tauri/src/lib.rs:212-228、src-tauri/src/file_ops.rs:124-131 | 超大图并发有 OOM 风险 |
-| 8 | 多数查询命令非 async，在 IPC 主线程执行 | src-tauri/src/commands.rs:349-394、396-428、745-752、755-760 | 与持锁阶段叠加会冻结窗口 |
-| 9 | DB 初始化失败直接 panic；且服务创建早于单实例插件注册 | src-tauri/src/lib.rs:67-73、75-84 | release 无控制台时用户只见进程消失；二次启动会短暂并发打开库 |
-| 10 | set_config_value 无 key 白名单，可绕过 setup 直接改 storage_root | src-tauri/src/commands.rs:622-629 | 图库根指向未校验目录 |
-| 11 | 缩略图 .tmp 无唯一后缀，同缓存键并发 rename 可能竞争失败并回退发原图 | src-tauri/src/thumbnail.rs:135-144 | 偶发发原图、性能劣化 |
-| 12 | copy_image_keep_name 用 exists() + copy，存在 TOCTOU 与半文件 | src-tauri/src/file_ops.rs:86-99 | 并发导入同名文件可能覆盖/残缺 |
-| 13 | 名称长度按字节（len）而非字符计数；未过滤控制字符；未覆盖「CON .txt」这类带空格保留名 | src-tauri/src/file_ops.rs:163-192 | 中文名 200 字节上限≈66 字；个别保留名漏网 |
-| 14 | collect_images 不判 file_type().is_file()，名为 cover.jpg 的子目录也会被收集 | src-tauri/src/file_ops.rs:44-53 | 导入时该目录被当图片复制并失败，计入 failed |
+| 1 | 关键词搜索时系列/标签筛选被丢弃 | src-tauri/src/service.rs:149-170 | **✅ 已修（`ce9cc4c`）**：`search_objects_filtered` 组合搜索与筛选 |
+| 2 | 编辑对象分 4 次独立提交 | src-tauri/src/service.rs:515-547 | **✅ 已修（`ce9cc4c`）**：单事务 `update_object` |
+| 3 | 服务层不校验名称 / 删除缺库根断言 | src-tauri/src/service.rs:496-505、707-714、804 | **✅ 已修（`874eb45`）**：三处名称校验 + 删除前库根断言（相对路径化排期在 Phase 3） |
+| 4 | collect_images 读目录失败返回空 Vec | src-tauri/src/file_ops.rs:42-46 | **✅ 已修（`ce9cc4c`）**：改返回 `Result` 并上抛 |
+| 5 | 老库缺唯一索引 idx_tags_unique | src-tauri/src/db.rs:190-206 | **✅ 已修（`ce9cc4c`）**：v4 增量迁移幂等补建 |
+| 6 | 删除对象持 DB 锁执行清缓存 + remove_dir_all | src-tauri/src/service.rs:664-730 | **未修（Phase 2）**：大目录/机械盘时阻塞其他命令 |
+| 7 | 协议层读文件整入内存且无大小上限；.thumb 嗅探整读 | src-tauri/src/lib.rs:235-251、src-tauri/src/file_ops.rs:125 | **未修（Phase 1/2）**：超大图并发有 OOM 风险 |
+| 8 | 16 条查询/写命令非 async，在 IPC 主线程执行 | src-tauri/src/commands.rs:319-482、775-792 | **未修（Phase 2）**：与持锁阶段叠加会冻结窗口 |
+| 9 | DB 初始化失败 panic / 服务创建早于单实例插件 | src-tauri/src/lib.rs:70-81、211-233 | **✅ 已修（`ce9cc4c`）**：延后至 `build()` 之后，失败弹原生框退出 |
+| 10 | set_config_value 无 key 白名单 | src-tauri/src/commands.rs:617-632 | **✅ 已修（`874eb45`）**：仅放行 `ui_` ≤64 字符键名 |
+| 11 | 缩略图 .tmp 无唯一后缀 | src-tauri/src/thumbnail.rs:136-142 | **未修（Phase 2）**：同缓存键并发 rename 竞争回退原图 |
+| 12 | copy_image_keep_name 用 exists() + copy（TOCTOU） | src-tauri/src/file_ops.rs:79-98 | **未修（Phase 2）**：并发导入同名文件可能覆盖/残缺 |
+| 13 | 名称长度按字节计/未滤控制字符/带空格保留名漏网 | src-tauri/src/file_ops.rs:157-204 | **✅ 已修（`ce9cc4c`/`874eb45`）** |
+| 14 | collect_images 不判 file_type().is_file() | src-tauri/src/file_ops.rs:47-52 | **未修（Phase 3）**：名为 `.jpg` 的子目录会被收集 |
 
-### 10.2 待产品判断（无结论）
+### 10.2 产品口径裁定进展
 
-| # | 现象 | 依据 | 待定问题 |
+| # | 现象 | 依据 | 状态 / 裁定 |
 | --- | --- | --- | --- |
-| 15 | get_series_volumes 固定传 include_r18=true | src-tauri/src/commands.rs:745-752 | 全局关闭 R-18 时详情侧栏仍出现 R-18 分卷：是设计还是缺陷 |
-| 16 | CSP 为 null | src-tauri/tauri.conf.json:32 | 是否需设 CSP |
-| 17 | 单页对象（image_count=1、last_read_idx=0）导入后立即显示「读完」角标 | frontend/src/components/ObjectCard.vue:113-116 | 与「未读无标记」的产品表述冲突，需确认是否应排除单页对象 |
-| 18 | 「阅读进度」排序用 idx/image_count，卡片进度条用 idx/(image_count-1) | frontend/src/components/Bookshelf.vue:156 vs frontend/src/utils.js:15 | 同一概念两套口径，排序与显示会不同步 |
+| 15 | get_series_volumes 固定传 include_r18=true | src-tauri/src/commands.rs:753 | **已定案（Phase 2）**：关闭 R-18 时同步隐藏 R-18 分卷 |
+| 16 | CSP 为 null | src-tauri/tauri.conf.json:32 | **已定案（Phase 1）**：启用收紧版 CSP |
+| 17 | 单页对象（image_count=1、last_read_idx=0）导入后立即显示「读完」角标 | frontend/src/components/ObjectCard.vue | **待调整（Phase 4）**：与未读 `0%` 排序口径对齐 |
+| 18 | 「阅读进度」排序与卡片进度条公式不一致 | frontend/src/utils.js | **✅ 已修（`4b5dadf`）**：已统一复用 `readProgressPct` |
 
 ### 10.3 真机未验证（不得视为已验收）
 

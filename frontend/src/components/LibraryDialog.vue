@@ -1,5 +1,6 @@
 <template>
-  <n-modal v-model:show="show" preset="card" title="库管理" style="width: 600px;">
+  <n-modal v-model:show="show" preset="card" title="库管理" style="width: 600px;"
+           :mask-closable="!anyBusy" :closable="!anyBusy" :close-on-esc="!anyBusy">
     <p class="desc">
       修改库路径会迁移所有已导入对象到新的根目录。迁移完成前，当前库路径不会生效。
     </p>
@@ -10,7 +11,7 @@
     <div class="field-label">新库路径</div>
     <n-input-group>
       <n-input v-model:value="newRoot" placeholder="选择新目录…" readonly />
-      <n-button @click="browse">浏览…</n-button>
+      <n-button :disabled="anyBusy" @click="browse">浏览…</n-button>
     </n-input-group>
 
     <div class="field-label">缩略图缓存</div>
@@ -18,7 +19,7 @@
       <span class="hint-inline">
         清理失效缓存（已删除对象/被替换源文件的残留），总量超过 2GB 时按最旧优先删除
       </span>
-      <n-button size="small" :loading="pruneBusy" :disabled="!store.storageRoot" @click="runPrune">
+      <n-button size="small" :loading="pruneBusy" :disabled="!store.storageRoot || anyBusy" @click="runPrune">
         清理缓存
       </n-button>
     </div>
@@ -28,7 +29,7 @@
       <span class="hint-inline">
         外部删除/移动/手动添加文件后对账：先生成只读报告，修复按勾选执行
       </span>
-      <n-button size="small" :loading="verifyBusy" :disabled="!store.storageRoot" @click="runVerify">
+      <n-button size="small" :loading="verifyBusy" :disabled="!store.storageRoot || anyBusy" @click="runVerify">
         校验库
       </n-button>
     </div>
@@ -40,13 +41,13 @@
       </div>
       <template v-else>
         <div v-if="report.abnormal.length" class="fix-checks">
-          <n-checkbox v-model:checked="fixRemoveMissing" :disabled="!missingIds.length">
+          <n-checkbox v-model:checked="fixRemoveMissing" :disabled="!missingIds.length || anyBusy">
             移除缺失图片记录（{{ report.missing_images_total }} 张）
           </n-checkbox>
-          <n-checkbox v-model:checked="fixRegister" :disabled="!registerIds.length">
+          <n-checkbox v-model:checked="fixRegister" :disabled="!registerIds.length || anyBusy">
             补登记未登记文件（{{ report.unregistered_total }} 张）
           </n-checkbox>
-          <n-checkbox v-model:checked="fixRemoveEmpty" :disabled="!emptyIds.length">
+          <n-checkbox v-model:checked="fixRemoveEmpty" :disabled="!emptyIds.length || anyBusy">
             删除已无有效图片的对象（{{ emptyIds.length }} 个，不删文件）
           </n-checkbox>
         </div>
@@ -62,7 +63,7 @@
           孤儿目录（磁盘有、库里无记录，可导入）：{{ report.orphan_dirs.join('、') }}
         </div>
         <div v-if="report.abnormal.length" class="verify-actions">
-          <n-button size="small" type="primary" :loading="fixBusy" @click="runFix">应用修复</n-button>
+          <n-button size="small" type="primary" :loading="fixBusy" :disabled="anyBusy" @click="runFix">应用修复</n-button>
         </div>
       </template>
     </div>
@@ -76,7 +77,7 @@
 
     <template #footer>
       <div class="footer">
-        <n-button type="primary" :disabled="!newRoot || newRoot === store.storageRoot"
+        <n-button type="primary" :disabled="!newRoot || newRoot === store.storageRoot || anyBusy"
                   :loading="busy" @click="run">
           开始迁移
         </n-button>
@@ -86,10 +87,10 @@
 </template>
 
 <script setup>
-import { ref, computed } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { NModal, NButton, NInput, NInputGroup, NAlert, NProgress, NCheckbox, useMessage } from 'naive-ui'
 import { api, dialog } from '../api'
-import { store } from '../store'
+import { store, refreshActiveView } from '../store'
 
 const props = defineProps({ show: Boolean })
 const emit = defineEmits(['update:show'])
@@ -130,15 +131,26 @@ const fixBusy = ref(false)
 const fixRemoveMissing = ref(true)
 const fixRegister = ref(true)
 const fixRemoveEmpty = ref(false)   // 删除对象属破坏性操作，默认不勾
+const anyBusy = computed(() => busy.value || pruneBusy.value || verifyBusy.value || fixBusy.value)
+
+watch(() => props.show, v => {
+  if (!v) {
+    report.value = null
+    errMsg.value = ''
+    newRoot.value = ''
+  }
+})
 
 const missingIds = computed(() =>
   (report.value?.abnormal || []).filter(o => o.missing_images.length).map(o => o.obj_id))
 const registerIds = computed(() =>
   (report.value?.abnormal || []).filter(o => o.unregistered_files.length).map(o => o.obj_id))
-// 空对象判定：目录缺失，或（补登记前）已无任何有效图片
+// 勾选补登记时按「补登记后是否仍有效为空」判定，未勾选则沿用无有效已登记图片判定
 const emptyIds = computed(() =>
   (report.value?.abnormal || []).filter(o =>
-    !o.dir_exists || o.image_count === 0 || o.missing_images.length >= o.image_count)
+    fixRegister.value
+      ? o.effectively_empty
+      : (!o.dir_exists || o.image_count === 0 || o.missing_images.length >= o.image_count))
     .map(o => o.obj_id))
 
 async function runVerify() {
@@ -163,7 +175,7 @@ async function runFix() {
     })
     message.success(`修复完成：移除 ${r.removed_rows} 条失效记录，补登记 ${r.registered} 张，删除 ${r.removed_objects} 个空对象`)
     await runVerify()   // 复审刷新报告
-    store.reloadTick++  // 书架同步刷新（可能有对象被移除）
+    refreshActiveView() // 同步刷新书架与当前详情页
   } catch (e) {
     message.error(e.message || String(e))
   } finally {
@@ -177,12 +189,14 @@ async function browse() {
 }
 
 async function run() {
+  const target = newRoot.value
+  if (!target) return
   errMsg.value = ''
   busy.value = true
   try {
-    const result = await api.migrate(newRoot.value)
-    store.storageRoot = newRoot.value
-    store.reloadTick++        // 库根已变更，书架按新路径重新拉取
+    const result = await api.migrate(target)
+    store.storageRoot = target
+    refreshActiveView()        // 库根已变更，按新路径同步刷新活动视图与元数据
     if (result.warnings?.length) {
       message.warning(`迁移完成（${result.moved} 个对象），有 ${result.warnings.length} 条库外路径警告`)
       console.warn('迁移警告：', result.warnings)

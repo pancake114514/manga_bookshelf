@@ -96,6 +96,46 @@
   只有构建级验证 + §0.7 的启动冒烟，未逐条走查。
 - 历史遗留未验证：R-18 遮罩解除、阅读器偏好恢复、迁移/删除的关闭拦截。
 
+### 0.9 2026-11-28 全量代码审查、文档对齐与修复计划落盘
+
+1. **全量只读审查**：对 `master @ 0247e3a` 开展前后端全面设计缺陷审计（后端 4 Critical / 9 High / 10 Medium / 5 Low；前端 4 Critical / 12 High / 15 Medium / 7 Low）。
+2. **已锁定 4 项设计决策**：
+   - 换封面（Phase 1）：新增 `set_cover_from_file` 校验并复制到对象目录为 `.thumb.<ext>`，封堵库外 `cover_image` 任意文件读取；
+   - 路径模型（Phase 3）：通过 Schema v5（含自动备份与前向版本拒绝）将 DB 存储路径改造为相对 `storage_root` 的相对路径，并支持跨盘迁移；
+   - 系列侧栏 R-18（Phase 2）：关闭 R-18 时隐藏 R-18 分卷；
+   - 协议门禁（Phase 0）：轻量方案（Rust IPC serde 契约单测 + 前端 ESLint + `eslint-plugin-vue` + JSDoc `checkJs` + `npm test`）。
+3. **文档与计划**：已将 `README.md`、`docs/technical/*`、`docs/milestones.md`、`wiki/M1-Requirements.md`、`SPEC.md` 同步更新至 `0247e3a`（后端 5,786 行 / 74 项单测 / Schema v4），并将《前后端系统性缺陷修复与协议一致性治理计划》落盘至 [specs/2026-11-remediation-plan.md](specs/2026-11-remediation-plan.md)（首批范围为 Phase 0 + Phase 1，待用户批准后执行）。
+
+### 0.10 2026-11-28 Phase 0 + Phase 1 实施完成
+
+- **Phase 0**：新增后端 `error.rs`（`AppError`/`ErrorCode`）与 `StateResponse.supported_extensions`；前端收口 `errors.js` + `api.js`（统一 `ApiError`、`pickFile`、`win.startResize`）、安装并配置 ESLint（`eslint-plugin-vue`）+ JSDoc `checkJs` + `api.test.mjs`；同步修复 ESLint 检出的 `Bookshelf.silentReload` `seq` 漏判、`DirectoryView.rate` prop 变更与 `ImportDialog` 未使用索引。
+- **Phase 1**：
+  - 后端：新增 `set_cover_from_file`（拷贝至对象目录 `.cover_<8位uuid>.<ext>`）、`update_object` 校验封面在对象/库根内、`mangashelf://` 强制库根边界（403）/非图禁回退（415）/`nosniff`、启用 CSP；`delete_object` 改为严格 Fail-Closed、`open_in_explorer` 补库根边界与剥 `\\?\`；`checkpoint` 校验 `(busy, log, checkpointed)`、`add_image` 改 `ON CONFLICT(id) DO NOTHING`、`resolve_append_target_dir` 拒绝不存在对象；`migrate_library` 阶段 ③ 改 RAII `unchecked_transaction()` 与 `lock_db()` 毒锁回滚；`THUMB_SEMAPHORE` 改 RAII `SemaphorePermit`；统一 `LibraryService` 活动写任务计数并覆盖删除/迁移/导入/修复关闭拦截且防弹窗叠弹；`apply_series` 清除孤儿卷号；`sniff_image_file` 改 12 字节头读取并支持 TIFF。
+  - 前端：`EditDialog` 修复 `v-for` ref 数组崩溃、过滤建议、无系列禁填并清空卷号、保存中禁关；`EdgeResize` 在最大化/全屏隐藏并缩小热区避让滚动条与关闭按钮；`TagFields` + `Bookshelf` 批量打标支持三态 R-18，`changeCover` 改用单选 `pickFile` + `setCoverFromFile`。
+- **验证门禁（全绿）**：后端 `cargo test --lib` **84 passed** + `cargo clippy --all-targets -- -D warnings` 零警告；前端 `npm test`（2/2 套件）、`npm run lint`、`npm run typecheck`、`npm run build` 全部通过。
+- **待真机冒烟（`node dev.mjs`）**：外图换封面、CSP 下加载/样式与协议拦截、导入/迁移报错弹窗、编辑标签 `+`/双击、最大化右上角关闭与右侧滚动条、批量 R-18。
+
+### 0.11 2026-11-28 Phase 2 实施完成
+
+- **后端（并发 I/O 解耦、规则对齐与事务收口）**：
+  - 协议服务：`lib.rs` 将无界 `std::thread::spawn` 收敛为 8 worker 有界 `ProtocolPool`，迁移窗口通过 `try_begin_protocol_read` 返 503，`read_file_response` 限 **128 MB** 上限（超限 413）；`commands.rs` 封面解析改走轻量 `CoverInfo` 查询。
+  - 异步与锁治理：`db.rs` 设置 `PRAGMA busy_timeout = 5000`；其余查询/配置/文件打开命令全部标 `#[tauri::command(async)]`；`service.rs` 内存缓存 `storage_root` 供高频读取，`delete_object` 将缩略图清理与 `remove_dir_all` 移出 DB 锁，`apply_verify_fixes` 将盘探移出 DB 锁并在事务内完成补登记，`import_directory`/`import_single_files` 在 Phase 3 `unchecked_transaction` 内重算 `next_sort_order` 并改 `rollback_import` 为 best-effort；`update_object`、`update_last_read`、`set_series_for_object`、`add_bookmark`、`remove_bookmark` 补齐迁移守卫。
+  - 文件/缩略图并发：`thumbnail.rs` 新增 `20000×20000` / `256 MB` 解码限制、唯一 `.tmp.<uuid>` 与 `IN_FLIGHT_THUMBS` singleflight 去重；`file_ops.rs` 的 `copy_image_keep_name` 改 `create_new`；`library_manager.rs` 使用唯一探测文件并等待在途协议读排空；`commands.rs` 的 `get_series_volumes` 改为 `include_r18: Option<bool>`（默认 `false`）；`ObjectVerify` 新增 `effectively_empty`。
+- **前端（状态流统一、竞态消除与 UX 收口）**：
+  - `store.js` 分离 `catalog`、统一 `directoryBookmarks`（+ `loadDirectoryBookmarks`）、提供 `nextNavGen()`/`isCurrentNavGen()` 与 `refreshActiveView()`，并在瞬时失败时保留已有元数据；`TopBar` 读 `store.catalog`，`App.vue` 改接 `refreshActiveView()`。
+  - `Bookshelf.vue` 区分加载失败/加载中/真为空库/无匹配结果，修正 `store.objects` 写入时机、交错退出 420ms 上限、`groupedAll`/`groups` 拆层、`IntersectionObserver` 触发及 `openDir`/`openReader` 导航守卫；`DirectoryView`/`DirectorySidebar` 共享书签并随 `store.r18` 更新分卷列表。
+  - `Reader.vue` 互斥单/双页加载器、改 40 URL 有界防抖预载、增失败重试 UI、双页书签高亮与锁防抖、保护异步偏好恢复、`async back()` 等候落库并同步目录进度、修封面页码与自由缩放点击误翻及悬停/弹窗自动隐藏保护；`ImportDialog`/`EditDialog`/`LibraryDialog` 补齐关窗锁定、模式切换重置、`scanGen`/`batchRunId`/`seriesReqGen` 与 `effectively_empty` 对齐。
+- **验证门禁（全绿）**：后端 `cargo test --lib` **89 passed** + `cargo clippy --all-targets -- -D warnings` 零警告；前端 `npm test`（13 passed + naming ALL PASS）、`npm run lint`、`npm run typecheck`、`npm run build` 全部通过。
+
+### 0.12 2026-11-28 Phase 3 + 自适应网格平滑重排实施完成
+
+- **前端自适应网格 FLIP 平滑重排**：新增纯几何增量计算模块 `frontend/src/reflow.js`（及 `frontend/test/reflow.test.mjs` 单元测试）与 `frontend/src/composables/useGridReflow.js`（`ResizeObserver` + 单批读/单批 WAAPI 合成层 `translate3d` 补间动画 + 视口缓冲裁剪 + 在途动画连续接力 + `prefers-reduced-motion` 尊重），已接入 `Bookshelf.vue`（响应窗口/侧栏宽度变化、密度切换、系列组折叠）与 `DirectoryView.vue`（缩略图网格列数重排）。
+- **后端（Schema v5、相对路径、跨盘迁移与查询扩展性）**：
+  - Schema v5 与路径模型：`db.rs` 新增升级前自动 `checkpoint + .bak-v{current}` 备份、前向版本拒绝、`CHECK(last_read_idx >= 0)` 与 5 条性能/唯一索引，并在同事务内将 `objects`/`images` 路径转为相对 `storage_root` 的 `/` 路径（剥离 `\\?\`）；`library_manager.rs` 新增 `strip_win_verbatim`/`normalize_lexical_key`/`to_stored_rel_path`/`resolve_stored_path` 并修正 `map_path` 保留文件名原始大小写；`service.rs` 在全部读路径按权威 `storage_root` 解析物理路径，全部写路径保存相对路径。
+  - 跨盘迁移：`library_manager::move_dir_with_cross_device_fallback` 在同盘优先 `fs::rename`，跨设备错误自动降级「递归复制 + 文件数/字节校验 → DB 提交 → 删除源目录」，回滚按 `MoveKind` 精准清理拷贝产物。
+  - 扩展性与文件健壮性：`assemble_objects` 按 500 分块执行 `IN (?)`；`query_objects` 将 R-18/搜索/系列/多类别标签筛选下推 SQL；消除 `verify_library`/`prepare_library_migration`/`get_object_detail`/`get_tag_values` N+1；`storage_path_taken` 改索引+词法查找不触盘；Windows `verify_library`/`apply_verify_fixes` 文件名大小写不敏感；`thumbnail::thumb_prefix` 使用 `normalize_lexical_key`；`file_ops` `collect_images` 强制 `is_file()` 且 `find_thumb_cover` 按自然序确定性选择；`get_objects.filters` 去掉 JSON 二次序列化改传结构化对象。
+  - 验证门禁（全绿）：Rust `cargo test --lib` 102/102 通过、`cargo clippy --all-targets -- -D warnings` 零告警；前端 `npm test`（`api.test.mjs` 14、`naming.test.mjs` 12、`reflow.test.mjs` 13 全 PASS）、`npm run lint`、`npm run typecheck` 与 `npm run build` 全部通过。
+
 ## 1. 当前状态
 
 两路子代理审查（前端 Vue / 后端 Rust）共报出 **27 项缺陷 + 24 项死代码冗余**。本轮已处理：死代码全部（可安全删除的部分）、前端 5 项缺陷、后端批次 1（迁移数据安全）、页序修正。**后端批次 2–4 待做**，清单见 §5。

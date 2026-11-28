@@ -1,7 +1,7 @@
 <template>
   <main class="reader" :class="{ idle: !chromeVisible }" @wheel="onWheel" @mousemove="pokeChrome">
     <!-- 顶栏与主界面等高，整条均可拖动（系统原生拖动），交互控件以 mousedown.stop 排除 -->
-    <div class="top" @mousedown="barMouseDown">
+    <div class="top" @mousedown="barMouseDown" @mouseenter="onChromeEnter" @mouseleave="onChromeLeave">
       <!-- 左区：返回 + 对象名 + 书签 -->
       <div class="left">
         <n-button size="small" @mousedown.stop @click="back"><IconBack :size="14" /> 返回</n-button>
@@ -10,7 +10,8 @@
                   :type="currentBookmark ? 'primary' : 'default'" :secondary="!currentBookmark"
                   :title="currentBookmark ? '移除书签（B）' : '添加书签（B）'"
                   @click="toggleBookmark"><IconBookmark :size="14" /></n-button>
-        <n-popover trigger="click" placement="bottom-start" :width="340" :show-arrow="false">
+        <n-popover trigger="click" placement="bottom-start" :width="340" :show-arrow="false"
+                   @update:show="onBmPopoverChange">
           <template #trigger>
             <n-button size="small" @mousedown.stop title="书签列表">书签</n-button>
           </template>
@@ -63,9 +64,13 @@
 
     <div ref="stageEl" class="reader-stage" :class="[`zoom-${zoom}`, { panning: isPanning }]"
          @pointerdown="onStagePointerDown" @pointermove="onStagePointerMove"
-         @pointerup="onStagePointerUp" @pointercancel="onStagePointerUp" @dblclick="onStageDblClick">
+         @pointerup="onStagePointerUp" @pointercancel="onStagePointerCancel" @dblclick="onStageDblClick">
       <!-- 空对象兜底：0 图时给出明确空态而非无限转圈（正常入口已拦截，此处防御外部删图等异常数据） -->
       <div v-if="!total" class="empty-page">该对象没有内容</div>
+      <div v-else-if="loadError" class="empty-page">
+        图片加载失败
+        <n-button size="small" style="margin-left: 8px;" @click.stop="retryPage">重试</n-button>
+      </div>
       <template v-else-if="double">
         <div class="spread">
           <img v-if="shownLeft" :src="shownLeft" alt="" :style="freeStyleLeft">
@@ -79,7 +84,7 @@
       </template>
     </div>
 
-    <div v-if="total" class="bottom">
+    <div v-if="total" class="bottom" @mouseenter="onChromeEnter" @mouseleave="onChromeLeave">
       <div ref="barEl" class="progress" @pointerdown="onBarDown" @pointermove="onBarMove"
            @pointerup="onBarUp" @pointercancel="onBarUp">
         <div class="track" />
@@ -102,7 +107,7 @@ import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import { NButton, NButtonGroup, NSpin, NPopover, NInput, useMessage } from 'naive-ui'
 import { api, win } from '../api'
 import { store } from '../store'
-import { barMouseDown } from '../windowState'
+import { barMouseDown, fullscreen as winFullscreen } from '../windowState'
 import { IconBack, IconMaximize, IconDoublePage, IconBookmark, IconEdit, IconTrash } from './icons'
 import WindowControls from './WindowControls.vue'
 
@@ -127,15 +132,23 @@ const stageEl = ref(null)
 const isPanning = ref(false)
 const rtl = ref(true)
 const chromeVisible = ref(true)
-const fullscreen = ref(false)
+const fullscreen = winFullscreen
 let saveTimer = null
 let hideTimer = null
+let chromeHovered = false
+let bmPopoverOpen = false
+let unmounted = false
+let touchedDouble = false
+let touchedZoom = false
+let touchedDir = false
+let leaving = false
 
 // 图片显示层：新图完整解码后才切换 src，旧图保持显示（消除翻页闪白）。
 // 代际计数丢弃过期加载：快速连翻时，旧请求晚到不回写。
 const shownSingle = ref('')
 const shownLeft = ref('')
 const shownRight = ref('')
+const loadError = ref(false)
 let singleGen = 0
 let spreadGen = 0
 
@@ -157,7 +170,7 @@ const viewIndex = computed(() => (scrubIndex.value ?? index.value))
 const fillPct = computed(() => (total > 1 ? (viewIndex.value / (total - 1)) * 100 : 0))
 const label = computed(() => {
   const i = viewIndex.value
-  return double.value && i + 1 < total
+  return double.value && i > 0 && i + 1 < total
     ? `${i + 1}-${i + 2} / ${total}`
     : `${i + 1} / ${total}`
 })
@@ -204,15 +217,32 @@ function goTo(i) {
 function next() { goTo(index.value + (double.value ? 2 : 1)) }
 function prev() { goTo(index.value - (double.value ? 2 : 1)) }
 
-// 预加载相邻图片（前后各 3 张）
+// 预加载相邻图片（前后各 3 张）：防抖 120ms + 40 URL 有界 LRU，避免快速连翻打爆协议池
+const MAX_PRELOAD_CACHE = 40
+const preloadCache = new Set()
+let preloadTimer = null
 function preload(i) {
-  for (const off of [1, -1, 2, -2, 3, -3]) {
-    const n = i + off
-    if (n >= 0 && n < total) {
+  clearTimeout(preloadTimer)
+  preloadTimer = setTimeout(() => {
+    for (const off of [1, -1, 2, -2, 3, -3]) {
+      const n = i + off
+      if (n < 0 || n >= total) continue
+      const url = reader.images[n]?.image_url
+      if (!url) continue
+      if (preloadCache.has(url)) {
+        preloadCache.delete(url)
+        preloadCache.add(url)
+        continue
+      }
+      if (preloadCache.size >= MAX_PRELOAD_CACHE) {
+        const oldest = preloadCache.values().next().value
+        preloadCache.delete(oldest)
+      }
+      preloadCache.add(url)
       const im = new Image()
-      im.src = reader.images[n].image_url
+      im.src = url
     }
-  }
+  }, 120)
 }
 
 // ── 书签 ──
@@ -220,30 +250,58 @@ function preload(i) {
 const bookmarks = ref([])
 const editingId = ref(null)
 const editNote = ref('')
+let bmBusy = false
 
-async function loadBookmarks() {
-  try { bookmarks.value = await api.bookmarks(reader.obj.id) }
-  catch { bookmarks.value = [] }
+function syncDirectoryBookmarks() {
+  if (store.directory?.obj?.id === reader.obj.id) {
+    store.directoryBookmarks = [...bookmarks.value]
+  }
 }
 
-// 当前页是否已藏书签
-const currentBookmark = computed(() =>
-  bookmarks.value.find(b => b.page_idx === index.value))
+async function loadBookmarks() {
+  try {
+    const list = await api.bookmarks(reader.obj.id)
+    if (unmounted) return
+    bookmarks.value = list
+    syncDirectoryBookmarks()
+  } catch {
+    if (!unmounted) bookmarks.value = []
+  }
+}
+
+function visibleBookmarkPages() {
+  const i = index.value
+  return double.value && i > 0 && i + 1 < total ? [i, i + 1] : [i]
+}
+
+// 当前屏（含双页对开两页）是否已藏书签
+const currentBookmark = computed(() => {
+  const pages = visibleBookmarkPages()
+  return bookmarks.value.find(b => pages.includes(b.page_idx))
+})
 
 async function toggleBookmark() {
-  const existing = bookmarks.value.find(b => b.page_idx === index.value)
-  if (existing) {
-    try {
+  if (bmBusy) return
+  bmBusy = true
+  try {
+    const existing = currentBookmark.value
+    if (existing) {
       await api.removeBookmark(existing.id)
       bookmarks.value = bookmarks.value.filter(b => b.id !== existing.id)
-    } catch (e) { message.error(`移除书签失败：${e?.message || e}`) }
-  } else {
-    try {
+      syncDirectoryBookmarks()
+    } else {
       const row = await api.addBookmark({
         obj_id: reader.obj.id, page_idx: index.value, note: null,
       })
-      bookmarks.value = [...bookmarks.value, row].sort((a, b) => a.page_idx - b.page_idx)
-    } catch (e) { message.error(`添加书签失败：${e?.message || e}`) }
+      const nextList = bookmarks.value.filter(b => b.page_idx !== row.page_idx)
+      nextList.push(row)
+      bookmarks.value = nextList.sort((a, b) => a.page_idx - b.page_idx)
+      syncDirectoryBookmarks()
+    }
+  } catch (e) {
+    message.error(`操作书签失败：${e?.message || e}`)
+  } finally {
+    bmBusy = false
   }
 }
 
@@ -272,6 +330,7 @@ async function saveEdit(b) {
       note: editNote.value.trim() || null,
     })
     bookmarks.value = bookmarks.value.map(x => x.page_idx === row.page_idx ? row : x)
+    syncDirectoryBookmarks()
   } catch (e) { message.error(`保存备注失败：${e?.message || e}`) }
   editingId.value = null
   editNote.value = ''
@@ -280,58 +339,95 @@ async function removeBm(b) {
   try {
     await api.removeBookmark(b.id)
     bookmarks.value = bookmarks.value.filter(x => x.id !== b.id)
+    syncDirectoryBookmarks()
   } catch (e) { message.error(`删除书签失败：${e?.message || e}`) }
 }
 
-// 单页：异步解码完成后整体切换，旧图保持显示
-watch(() => current.value?.image_url, v => {
+function loadSingle(v) {
   const g = ++singleGen
+  loadError.value = false
   if (!v) { shownSingle.value = ''; return }
   const im = new Image()
-  im.onload = im.onerror = () => {
-    if (g !== singleGen) return
+  im.onload = () => {
+    if (g !== singleGen || double.value) return
     shownSingle.value = v
     naturalW.value = im.naturalWidth || 0
+    loadError.value = false
+  }
+  im.onerror = () => {
+    if (g !== singleGen || double.value) return
+    shownSingle.value = ''
+    naturalW.value = 0
+    loadError.value = true
   }
   im.src = v
-}, { immediate: true })
+}
 
-// 双页：两页都就绪才整屏切换，避免半屏先跳
-watch([spreadLeft, spreadRight], ([l, r]) => {
+function loadSpread(l, r) {
   const g = ++spreadGen
+  loadError.value = false
   if (!l && !r) { shownLeft.value = ''; shownRight.value = ''; return }
   const load = src => new Promise(res => {
     const im = new Image()
-    im.onload = im.onerror = () => res(im.naturalWidth || 0)
+    im.onload = () => res({ ok: true, w: im.naturalWidth || 0 })
+    im.onerror = () => res({ ok: false, w: 0 })
     im.src = src
   })
-  Promise.all([l ? load(l) : Promise.resolve(0), r ? load(r) : Promise.resolve(0)])
-    .then(([lw, rw]) => {
-      if (g !== spreadGen) return
-      shownLeft.value = l
-      shownRight.value = r
-      naturalLW.value = lw
-      naturalRW.value = rw
-      // 主位（随阅读方向）图片的自然宽作为单页切换时的回退基准
-      naturalW.value = (rtl.value ? rw : lw) || lw || rw || 0
-    })
+  Promise.all([
+    l ? load(l) : Promise.resolve({ ok: true, w: 0 }),
+    r ? load(r) : Promise.resolve({ ok: true, w: 0 }),
+  ]).then(([lr, rr]) => {
+    if (g !== spreadGen || !double.value) return
+    const failed = (l && !lr.ok) || (r && !rr.ok)
+    shownLeft.value = lr.ok ? l : ''
+    shownRight.value = rr.ok ? r : ''
+    naturalLW.value = lr.w
+    naturalRW.value = rr.w
+    // 主位（随阅读方向）图片的自然宽作为单页切换时的回退基准
+    naturalW.value = (rtl.value ? rr.w : lr.w) || lr.w || rr.w || 0
+    loadError.value = Boolean(failed)
+  })
+}
+
+function retryPage() {
+  if (double.value) loadSpread(spreadLeft.value, spreadRight.value)
+  else loadSingle(current.value?.image_url)
+}
+
+// 单页：仅在单页模式触发异步解码切换，旧图保持显示
+watch(() => current.value?.image_url, v => {
+  if (double.value) return
+  loadSingle(v)
 }, { immediate: true })
 
-// 切换双页时按对开基页对齐
-watch(double, () => { index.value = align(index.value) })
+// 双页：仅在双页模式触发，两页都就绪才整屏切换，避免半屏先跳
+watch([spreadLeft, spreadRight], ([l, r]) => {
+  if (!double.value) return
+  loadSpread(l, r)
+}, { immediate: true })
+
+// 切换双页时按对开基页对齐，并主动加载新模式画面（第 0 页对开 URL 未变时也需触发）
+watch(double, v => {
+  index.value = align(index.value)
+  if (v) loadSpread(spreadLeft.value, spreadRight.value)
+  else loadSingle(current.value?.image_url)
+})
 
 function toggleDouble() { setDouble(!double.value) }
 function setDouble(v) {
+  touchedDouble = true
   double.value = v
   api.setConfig(CFG_DOUBLE, v ? '1' : '0').catch(() => {})
 }
 function toggleDir() { setDir(!rtl.value) }
 function setDir(v) {
+  touchedDir = true
   rtl.value = v
   api.setConfig(CFG_DIR, v ? 'rtl' : 'ltr').catch(() => {})
 }
 function setZoom(z) {
   if (!ZOOMS.includes(z)) return
+  touchedZoom = true
   zoom.value = z
   api.setConfig(CFG_ZOOM, z).catch(() => {})
 }
@@ -365,6 +461,7 @@ async function ctrlZoom(e) {
     const img = stage.querySelector('img')
     // 直接问 DOM 要自然宽：双页时第一张图可能是副页，用主位基准会算错进入倍率
     const base = img && img.naturalWidth ? (img.clientWidth / img.naturalWidth) * 100 : 100
+    touchedZoom = true
     zoom.value = 'free'
     zoomPct.value = clampPct(Math.round(base))
   }
@@ -403,21 +500,39 @@ function onStagePointerUp(e) {
   const clicked = !panState.moved
   panState = null
   isPanning.value = false
-  if (!clicked) return
+  if (!clicked || zoom.value === 'free') return
   // 原点击翻页逻辑：阅读前进侧（RTL 左 1/3，LTR 右 1/3）
   const r = e.currentTarget.getBoundingClientRect()
   const x = e.clientX - r.left
   if (x < r.width / 3) (rtl.value ? next() : prev())
   else if (x > (2 * r.width) / 3) (rtl.value ? prev() : next())
 }
+function onStagePointerCancel() {
+  panState = null
+  isPanning.value = false
+}
 function onStageDblClick() {
   if (zoom.value === 'free') setZoom('fit')
 }
 
-// 工具栏自动隐藏：鼠标静止 2.2s 后淡出
+// 工具栏自动隐藏：鼠标静止 2.2s 后淡出（悬停栏位或展开书签弹层时暂停）
+function onChromeEnter() {
+  chromeHovered = true
+  clearTimeout(hideTimer)
+  chromeVisible.value = true
+}
+function onChromeLeave() {
+  chromeHovered = false
+  pokeChrome()
+}
+function onBmPopoverChange(v) {
+  bmPopoverOpen = v
+  pokeChrome()
+}
 function pokeChrome() {
   chromeVisible.value = true
   clearTimeout(hideTimer)
+  if (chromeHovered || bmPopoverOpen) return
   hideTimer = setTimeout(() => { chromeVisible.value = false }, 2200)
 }
 
@@ -452,26 +567,36 @@ function onKey(e) {
 onMounted(() => {
   window.addEventListener('keydown', onKey)
   pokeChrome()
-  // 恢复阅读器偏好（api.getConfig 已解包 ConfigResponse.value，这里直接拿字符串）
-  api.getConfig(CFG_DOUBLE).then(v => { if (v === '1') double.value = true }).catch(() => {})
-  api.getConfig(CFG_ZOOM).then(v => { if (ZOOMS.includes(v)) zoom.value = v }).catch(() => {})
-  api.getConfig(CFG_DIR).then(v => { if (v === 'ltr') rtl.value = false }).catch(() => {})
+  // 恢复阅读器偏好：若用户已在异步加载前手动切换过偏好，则忽略迟到的配置回填
+  api.getConfig(CFG_DOUBLE).then(v => { if (!unmounted && !touchedDouble && v === '1') double.value = true }).catch(() => {})
+  api.getConfig(CFG_ZOOM).then(v => { if (!unmounted && !touchedZoom && ZOOMS.includes(v)) zoom.value = v }).catch(() => {})
+  api.getConfig(CFG_DIR).then(v => { if (!unmounted && !touchedDir && v === 'ltr') rtl.value = false }).catch(() => {})
   preload(index.value)   // 进入时预热相邻页
   loadBookmarks()        // 加载当前对象书签
 })
 onUnmounted(() => {
+  unmounted = true
   window.removeEventListener('keydown', onKey)
   clearTimeout(saveTimer)
   clearTimeout(hideTimer)
   clearTimeout(scrubTimer)
+  clearTimeout(preloadTimer)
+  winFullscreen.value = false
   win.exitFullscreen()                                         // 兜底还原全屏
+  if (store.directory?.obj?.id === reader.obj.id) {
+    store.directory.obj.last_read_idx = index.value
+  }
   api.lastRead(reader.obj.id, index.value).catch(() => {})   // 退出前兜底落库
 })
 
-function back() {
-  // 落库与全屏还原由 onUnmounted 统一兜底：覆盖返回、Escape、外部切换视图所有退出路径
-  // 回到来处：详情页进入则回详情页，书架直达则回书架
-  // （直达时 store.directory 未设置，固定跳 directory 会因渲染空数据而卡死）
+async function back() {
+  if (leaving) return
+  leaving = true
+  clearTimeout(saveTimer)
+  await api.lastRead(reader.obj.id, index.value).catch(() => {})
+  if (store.directory?.obj?.id === reader.obj.id) {
+    store.directory.obj.last_read_idx = index.value
+  }
   const to = reader.from === 'directory' && store.directory ? 'directory' : 'shelf'
   store.view = { name: to }
 }

@@ -1,16 +1,18 @@
 <template>
-  <n-modal v-model:show="show" preset="card" title="导入图片" style="width: 520px;">
+  <n-modal v-model:show="show" preset="card" title="导入图片" style="width: 520px;"
+           :mask-closable="!(busy || batchRunning)" :closable="!(busy || batchRunning)"
+           :close-on-esc="!(busy || batchRunning)">
     <div class="mode-list">
-      <n-button block size="large" class="mode-btn" @click="setMode('new')">
+      <n-button block size="large" class="mode-btn" :disabled="busy || batchRunning" @click="setMode('new')">
         <IconFolder /> 新建目录（导入整个文件夹）
       </n-button>
-      <n-button block size="large" class="mode-btn" @click="setMode('append')">
+      <n-button block size="large" class="mode-btn" :disabled="busy || batchRunning" @click="setMode('append')">
         <IconLibrary /> 导入文件夹到已有目录
       </n-button>
-      <n-button block size="large" class="mode-btn" @click="setMode('files')">
+      <n-button block size="large" class="mode-btn" :disabled="busy || batchRunning" @click="setMode('files')">
         <IconImage /> 导入图片文件到已有目录
       </n-button>
-      <n-button block size="large" class="mode-btn" @click="setMode('batch')">
+      <n-button block size="large" class="mode-btn" :disabled="busy || batchRunning" @click="setMode('batch')">
         <IconLibrary /> 批量导入（按子文件夹建目录）
       </n-button>
     </div>
@@ -61,10 +63,10 @@
     <template v-if="mode === 'batch'">
       <div class="batch-summary">
         共 {{ batchEntries.length }} 个文件夹，已选 {{ checkedCount }} 个
-        <n-button quaternary size="tiny" @click="resetBatchScan(); openBatchPicker()">重选</n-button>
+        <n-button quaternary size="tiny" :disabled="batchRunning" @click="resetBatchScan(); openBatchPicker()">重选</n-button>
       </div>
       <div class="batch-list">
-        <div v-for="(e, i) in batchEntries" :key="e.path" class="batch-item">
+        <div v-for="e in batchEntries" :key="e.path" class="batch-item">
           <n-checkbox v-model:checked="e.checked" :disabled="batchRunning" />
           <div class="batch-item-main">
             <n-input v-model:value="e.name" size="small" placeholder="对象名称" :disabled="batchRunning" />
@@ -98,7 +100,7 @@
     <template #footer>
       <div class="footer">
         <n-button v-if="batchRunning" @click="batchCancelled = true">停止剩余</n-button>
-        <n-button v-else-if="mode" @click="mode = null; errMsg = ''; selectedFiles = []">返回</n-button>
+        <n-button v-else-if="mode" :disabled="busy" @click="setMode(null)">返回</n-button>
         <n-button type="primary" :disabled="!mode" :loading="busy || batchRunning" @click="run">
           {{ mode === 'batch' && batchRunning ? '导入中…' : '开始导入' }}
         </n-button>
@@ -113,7 +115,7 @@ import {
   NModal, NButton, NInput, NInputGroup, NSelect, NAlert, NProgress, NRate, NTag, NCheckbox, useMessage,
 } from 'naive-ui'
 import { api, dialog } from '../api'
-import { store, refreshTagValues, loadSeries } from '../store'
+import { store, loadLibraryMeta } from '../store'
 import TagFields from './TagFields.vue'
 import { IconFolder, IconLibrary, IconImage } from './icons'
 import { parseMangaName, applyParsedTags } from '../naming'
@@ -146,16 +148,18 @@ const batchResults = ref([])      // { folder, ok, error? }
 const batchIndex = ref(0)
 const batchTotal = ref(0)
 
+let scanGen = 0
+let batchRunId = 0
+let activeBatchToken = null
+
 const checkedCount = computed(() => batchEntries.value.filter(e => e.checked).length)
 const batchProgress = computed(() =>
   batchTotal.value ? Math.round((batchIndex.value / batchTotal.value) * 100) : 0)
 
 const objectOptions = computed(() =>
-  store.objects.map(o => ({ label: o.name, value: o.id })))
+  store.catalog.map(o => ({ label: o.name, value: o.id })))
 
-// 重置全部表单状态（关闭弹窗 / 导入成功时调用）
-function resetAll() {
-  mode.value = null
+function resetModeFields() {
   sourceDir.value = ''
   name.value = ''
   newTags.value = {}
@@ -164,22 +168,33 @@ function resetAll() {
   selectedFiles.value = []
   errMsg.value = ''
   resetBatchScan()
-  batchRunning.value = false
-  batchCancelled.value = false
   batchResults.value = []
   batchIndex.value = 0
   batchTotal.value = 0
 }
 
+// 重置全部表单状态（关闭弹窗 / 导入成功时调用）
+function resetAll() {
+  if (activeBatchToken) activeBatchToken.cancelled = true
+  activeBatchToken = null
+  batchRunId++
+  mode.value = null
+  resetModeFields()
+  batchRunning.value = false
+  batchCancelled.value = false
+}
+
 function resetBatchScan() {
+  scanGen++
   batchEntries.value = []
 }
 
-// 切换导入模式，同时清空上一步残留的错误提示；
+// 切换导入模式，同时重置各模式残留字段；
 // 批量模式不做任何停留，直接弹出多选文件夹对话框（取消则回到方式列表）
 function setMode(m) {
+  if (busy.value || batchRunning.value) return
+  resetModeFields()
   mode.value = m
-  errMsg.value = ''
   if (m === 'batch') openBatchPicker()
 }
 
@@ -214,7 +229,7 @@ function basename(path) {
 }
 
 async function pickImages() {
-  const files = await dialog.pickFiles('选择要导入的图片')
+  const files = await dialog.pickFiles('选择要导入的图片', store.supportedExtensions)
   if (files.length) {
     const set = new Set(selectedFiles.value)
     for (const f of files) set.add(f)
@@ -228,9 +243,11 @@ function removeFile(i) {
 
 // ── 批量导入 ──
 async function addEntries(paths) {
+  const myScan = ++scanGen
   const existing = new Set(batchEntries.value.map(e => e.path))
   const added = []
   for (const p of paths) {
+    if (myScan !== scanGen) return
     if (existing.has(p)) continue
     existing.add(p)
     let count = 0
@@ -242,6 +259,7 @@ async function addEntries(paths) {
     } catch (e) {
       count_error = e.message || String(e)
     }
+    if (myScan !== scanGen) return
     const folder = p.split(/[\\/]/).filter(Boolean).pop() || p
     const parsed = parseMangaName(folder)
     added.push({
@@ -253,6 +271,7 @@ async function addEntries(paths) {
       checked: count > 0,
     })
   }
+  if (myScan !== scanGen) return
   if (!added.length) { errMsg.value = '所选文件夹已在清单中'; return }
   batchEntries.value = [...batchEntries.value, ...added]
 }
@@ -275,13 +294,16 @@ function mergeBatchTags(entry) {
 async function runBatch() {
   const items = batchEntries.value.filter(e => e.checked)
   if (!items.length) { errMsg.value = '请至少勾选一个子文件夹'; return }
+  const myRun = ++batchRunId
+  const token = { cancelled: false }
+  activeBatchToken = token
   batchRunning.value = true
   batchCancelled.value = false
   batchResults.value = []
   batchIndex.value = 0
   batchTotal.value = items.length
   for (const e of items) {
-    if (batchCancelled.value || !show.value) break   // 手动停止 / 关闭弹窗
+    if (token.cancelled || batchCancelled.value || myRun !== batchRunId || !show.value) break
     const displayName = e.name.trim() || e.folder
     try {
       const check = await api.validateName(displayName)
@@ -292,15 +314,18 @@ async function runBatch() {
         tags: mergeBatchTags(e),
         is_new: true,
       })
+      if (token.cancelled || myRun !== batchRunId) return
       batchResults.value.push({ folder: displayName, ok: true })
     } catch (err) {
+      if (token.cancelled || myRun !== batchRunId) return
       batchResults.value.push({ folder: displayName, ok: false, error: err.message })
     }
     batchIndex.value++
   }
+  if (token.cancelled || myRun !== batchRunId) return
+  if (activeBatchToken === token) activeBatchToken = null
   batchRunning.value = false
-  refreshTagValues()
-  loadSeries()
+  loadLibraryMeta()
   emit('done')
   const okN = batchResults.value.filter(r => r.ok).length
   const failN = batchResults.value.length - okN
@@ -358,8 +383,7 @@ async function run() {
     message.success(`导入完成：成功 ${result.success} 张${result.failed ? `，失败 ${result.failed} 张` : ''}`)
     emit('update:show', false)
     resetAll()
-    refreshTagValues()
-    loadSeries()
+    loadLibraryMeta()
     emit('done')
   } catch (e) {
     errMsg.value = e.message

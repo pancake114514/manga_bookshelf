@@ -1,11 +1,14 @@
 import { ref } from 'vue'
 import { win } from './api'
 
-// 最大化状态共享
+// 最大化与全屏状态共享（供 EdgeResize 隐藏热区、WindowControls 切换图标）
 export const maximized = ref(false)
+export const fullscreen = ref(false)
 
 export async function syncMaximized() {
-  maximized.value = await win.isMaximized()
+  const [isMax, isFs] = await Promise.all([win.isMaximized(), win.isFullscreen()])
+  maximized.value = isMax
+  fullscreen.value = isFs
 }
 
 // 顶栏按下：Tauri 原生 startDragging 替代 pywebview 三段式手动拖动。

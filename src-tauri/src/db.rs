@@ -14,6 +14,26 @@ use uuid::Uuid;
 
 // ── 数据模型 ──────────────────────────────────────────────────────────────────
 
+#[derive(Debug, Clone)]
+pub struct CoverInfo {
+    pub cover_image: Option<String>,
+    pub first_image: Option<String>,
+}
+
+impl CoverInfo {
+    pub fn resolve_file(&self) -> Option<String> {
+        self.cover_image
+            .as_ref()
+            .filter(|p| std::path::Path::new(p).is_file())
+            .or_else(|| {
+                self.first_image
+                    .as_ref()
+                    .filter(|p| std::path::Path::new(p).is_file())
+            })
+            .cloned()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObjectRow {
     pub id: String,
@@ -103,6 +123,8 @@ impl Tags {
 
 // ── 基线 DDL 与迁移步骤 ──────────────────────────────────────────────────────
 
+pub const LATEST_SCHEMA_VERSION: i64 = 5;
+
 /// 基线 DDL（v1 schema）——全新库建表脚本，含去重/清孤儿。
 /// 老库迁移时不执行此段，仅由增量步骤补列/建表。
 const BASELINE_DDL: &str = r#"
@@ -120,7 +142,7 @@ const BASELINE_DDL: &str = r#"
         source_path   TEXT,
         storage_path  TEXT,
         cover_image   TEXT,
-        last_read_idx INTEGER DEFAULT 0,
+        last_read_idx INTEGER DEFAULT 0 CHECK(last_read_idx >= 0),
         created_at    DATETIME DEFAULT CURRENT_TIMESTAMP
     );
 
@@ -215,7 +237,7 @@ pub struct Database {
 impl Database {
     pub fn open(path: &str) -> Result<Self, String> {
         let conn = Connection::open(path).map_err(|e| format!("打开数据库失败: {e}"))?;
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;")
             .map_err(|e| format!("设置 PRAGMA 失败: {e}"))?;
         let mut db = Self { conn };
         db.init_tables()?;
@@ -228,13 +250,48 @@ impl Database {
     }
 
     /// 版本化迁移：读 PRAGMA user_version，按需执行基线 DDL 或增量步骤。
+    /// - current > LATEST_SCHEMA_VERSION：拒绝降级打开（防未来版本 DB 损坏）
+    /// - 0 < current < LATEST_SCHEMA_VERSION：迁移前 WAL checkpoint 并自动复制 `.bak-v{current}`
     /// - user_version == 0 且 objects 表已存在（老库）：仅置基线 1，不重建表
     /// - user_version == 0 且无 objects 表（全新库）：执行基线 DDL 后置 1
-    /// - 逐版本增量迁移至最新
+    /// - 逐版本增量迁移至 LATEST_SCHEMA_VERSION (v5)
     fn migrate(conn: &mut Connection) -> Result<(), String> {
         let current: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(|e| format!("读取 schema 版本失败: {e}"))?;
+
+        if current > LATEST_SCHEMA_VERSION {
+            return Err(format!(
+                "数据库版本过新（当前 v{current}，应用最高支持 v{LATEST_SCHEMA_VERSION}），请升级应用后再打开"
+            ));
+        }
+
+        if current > 0 && current < LATEST_SCHEMA_VERSION {
+            if let Some(db_path) = conn
+                .path()
+                .filter(|p| !p.is_empty() && std::path::Path::new(p).is_file())
+                .map(|s| s.to_string())
+            {
+                let (busy, log, checkpointed): (i64, i64, i64) = conn
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })
+                    .map_err(|e| format!("迁移前 WAL checkpoint 失败: {e}"))?;
+                if busy != 0 || log != checkpointed {
+                    return Err(format!(
+                        "迁移前 WAL checkpoint 未完成（busy={busy}, log={log}, checkpointed={checkpointed}）"
+                    ));
+                }
+                let bak_path = format!("{db_path}.bak-v{current}");
+                let tmp_bak = format!("{bak_path}.tmp");
+                let res = std::fs::copy(&db_path, &tmp_bak)
+                    .and_then(|_| std::fs::rename(&tmp_bak, &bak_path));
+                if let Err(e) = res {
+                    let _ = std::fs::remove_file(&tmp_bak);
+                    return Err(format!("创建升级前自动备份失败（{bak_path}）: {e}"));
+                }
+            }
+        }
 
         if current == 0 {
             // 判断是否为老库（objects 表已存在）
@@ -246,9 +303,7 @@ impl Database {
                 )
                 .map_err(|e| format!("检测已有表失败: {e}"))?;
 
-            // 基线 DDL 与版本号同事务原子提交：PRAGMA user_version 写库头、随事务落盘，
-            // 消除"DDL 已提交而版本未更新"的崩溃窗口（该窗口会导致重启后重跑 ALTER 报
-            // duplicate column、库无法打开），也避免全新库半初始化被误判为老库
+            // 基线 DDL 与版本号同事务原子提交：PRAGMA user_version 写库头、随事务落盘
             let tx = conn
                 .unchecked_transaction()
                 .map_err(|e| format!("开启基线事务失败: {e}"))?;
@@ -262,7 +317,7 @@ impl Database {
                 .map_err(|e| format!("提交基线事务失败: {e}"))?;
         }
 
-        // 逐版本增量迁移：DDL 与版本号在同一事务内原子提交（同上理由）
+        // 逐版本增量迁移 v2..=v4
         for &(target, sql) in MIGRATE_STEPS {
             if current < target {
                 let tx = conn
@@ -277,14 +332,147 @@ impl Database {
             }
         }
 
+        // v4 → v5：索引补齐、约束去重、相对路径演进与 \\?\ 前缀剥离
+        if current < 5 {
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| format!("开启 v5 迁移事务失败: {e}"))?;
+            let res: Result<(), String> = (|| {
+                tx.execute_batch(
+                    r#"
+                    UPDATE objects SET last_read_idx = 0 WHERE last_read_idx < 0;
+                    DELETE FROM images WHERE rowid NOT IN (
+                        SELECT MIN(rowid) FROM images GROUP BY object_id, filename
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_images_object_order
+                        ON images(object_id, sort_order, filename);
+                    CREATE INDEX IF NOT EXISTS idx_objects_series_vol
+                        ON objects(series_id, volume, created_at);
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_objects_series_vol_unique
+                        ON objects(series_id, volume)
+                        WHERE series_id IS NOT NULL AND volume IS NOT NULL;
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_images_object_filename
+                        ON images(object_id, filename);
+                    CREATE INDEX IF NOT EXISTS idx_objects_storage_path
+                        ON objects(storage_path);
+                    INSERT OR REPLACE INTO config(key, value) VALUES('schema_version', '5');
+                    "#,
+                )
+                .map_err(|e| format!("迁移至 v5 DDL 失败: {e}"))?;
+
+                let raw_root: Option<String> = tx
+                    .query_row(
+                        "SELECT value FROM config WHERE key='storage_root'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok();
+                if let Some(root) = raw_root.filter(|s| !s.trim().is_empty()) {
+                    let clean_root =
+                        crate::library_manager::strip_win_verbatim(root.trim()).into_owned();
+                    if clean_root != root {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO config(key, value) VALUES('storage_root', ?)",
+                            params![clean_root],
+                        )
+                        .map_err(|e| format!("v5 规范化 storage_root 失败: {e}"))?;
+                    }
+
+                    let obj_rows: Vec<(String, Option<String>, Option<String>)> = {
+                        let mut stmt = tx
+                            .prepare("SELECT id, storage_path, cover_image FROM objects")
+                            .map_err(|e| format!("v5 读取对象路径失败: {e}"))?;
+                        let rows = stmt
+                            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                            .map_err(|e| format!("v5 读取对象路径失败: {e}"))?
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|e| format!("v5 读取对象路径失败: {e}"))?;
+                        rows
+                    };
+                    for (oid, sp_opt, cov_opt) in obj_rows {
+                        if let Some(sp) = sp_opt.filter(|s| !s.trim().is_empty()) {
+                            let rel_sp =
+                                crate::library_manager::to_stored_rel_path(&sp, &clean_root);
+                            if rel_sp != sp {
+                                tx.execute(
+                                    "UPDATE objects SET storage_path=? WHERE id=?",
+                                    params![rel_sp, oid],
+                                )
+                                .map_err(|e| format!("v5 更新对象存储路径失败: {e}"))?;
+                            }
+                        }
+                        if let Some(cov) = cov_opt.filter(|s| !s.trim().is_empty()) {
+                            let rel_cov =
+                                crate::library_manager::to_stored_rel_path(&cov, &clean_root);
+                            if rel_cov != cov {
+                                tx.execute(
+                                    "UPDATE objects SET cover_image=? WHERE id=?",
+                                    params![rel_cov, oid],
+                                )
+                                .map_err(|e| format!("v5 更新封面路径失败: {e}"))?;
+                            }
+                        }
+                    }
+
+                    let img_rows: Vec<(String, String)> = {
+                        let mut stmt = tx
+                            .prepare("SELECT id, filepath FROM images")
+                            .map_err(|e| format!("v5 读取图片路径失败: {e}"))?;
+                        let rows = stmt
+                            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                            .map_err(|e| format!("v5 读取图片路径失败: {e}"))?
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|e| format!("v5 读取图片路径失败: {e}"))?;
+                        rows
+                    };
+                    for (img_id, fp) in img_rows {
+                        if fp.trim().is_empty() {
+                            continue;
+                        }
+                        let rel_fp = crate::library_manager::to_stored_rel_path(&fp, &clean_root);
+                        if rel_fp != fp {
+                            tx.execute(
+                                "UPDATE images SET filepath=? WHERE id=?",
+                                params![rel_fp, img_id],
+                            )
+                            .map_err(|e| format!("v5 更新图片路径失败: {e}"))?;
+                        }
+                    }
+                }
+
+                tx.execute_batch("PRAGMA user_version = 5")
+                    .map_err(|e| format!("设置 schema 版本 v5 失败: {e}"))?;
+                Ok(())
+            })();
+            match res {
+                Ok(()) => tx
+                    .commit()
+                    .map_err(|e| format!("提交 v5 迁移事务失败: {e}"))?,
+                Err(e) => {
+                    let _ = tx.rollback();
+                    return Err(e);
+                }
+            }
+        }
+
         Ok(())
     }
 
-    /// 将 WAL 合并回主库文件并截断（备份前调用，确保复制主文件即含全部数据）
+    /// 将 WAL 合并回主库文件并截断（备份前调用，确保复制主文件即含全部数据）。
+    /// 必须检查 (busy, log, checkpointed)：若 busy != 0 或存在未回写页，说明拷贝会丢数据。
     pub fn checkpoint(&self) -> Result<(), String> {
-        self.conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
-            .map_err(|e| format!("WAL checkpoint 失败: {e}"))
+        let (busy, log, checkpointed): (i64, i64, i64) = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|e| format!("WAL checkpoint 失败: {e}"))?;
+        if busy != 0 || log != checkpointed {
+            return Err(format!(
+                "WAL checkpoint 未完成（busy={busy}, log={log}, checkpointed={checkpointed}）"
+            ));
+        }
+        Ok(())
     }
 
     // ── 配置 ───────────────────────────────────────────────────────────────
@@ -353,6 +541,26 @@ impl Database {
         }
     }
 
+    /// 轻量封面解析查询：只取 cover_image 与首图路径，避免加载全量标签与图片行。
+    pub fn get_cover_info(&self, obj_id: &str) -> Result<Option<CoverInfo>, String> {
+        match self.conn.query_row(
+            "SELECT o.cover_image,
+                    (SELECT i.filepath FROM images i WHERE i.object_id = o.id ORDER BY i.sort_order, i.filename LIMIT 1)
+             FROM objects o WHERE o.id = ?1",
+            params![obj_id],
+            |row| {
+                Ok(CoverInfo {
+                    cover_image: row.get(0)?,
+                    first_image: row.get(1)?,
+                })
+            },
+        ) {
+            Ok(info) => Ok(Some(info)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(format!("查询封面信息失败: {e}")),
+        }
+    }
+
     pub fn update_object_name(&self, obj_id: &str, name: &str) -> Result<(), String> {
         self.conn
             .execute(
@@ -388,10 +596,11 @@ impl Database {
     }
 
     pub fn update_last_read(&self, obj_id: &str, idx: i64) -> Result<(), String> {
+        let clamped = idx.max(0);
         self.conn
             .execute(
                 "UPDATE objects SET last_read_idx=? WHERE id=?",
-                params![idx, obj_id],
+                params![clamped, obj_id],
             )
             .map_err(|e| format!("更新阅读进度失败: {e}"))?;
         Ok(())
@@ -457,7 +666,7 @@ impl Database {
 
     // ── 批量查询 ────────────────────────────────────────────────────────────
 
-    /// 批量组装对象（一次查 tags、图片数量、首图路径，避免 N+1）
+    /// 批量组装对象（按 500 分块查 tags、图片数量、首图路径，避免突破 SQLite 变量上限）
     pub fn assemble_objects(
         &self,
         rows: &[ObjectRow],
@@ -467,81 +676,85 @@ impl Database {
             return Ok(Vec::new());
         }
 
+        const IN_CHUNK_SIZE: usize = 500;
         let obj_ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
-        let placeholders = vec!["?"; obj_ids.len()].join(",");
-
-        // 批量查 tags
-        let sql_tags = format!(
-            "SELECT object_id, category, value FROM tags WHERE object_id IN ({placeholders})"
-        );
         let mut tag_map: HashMap<String, Vec<(String, String)>> = HashMap::new();
-        {
-            let mut stmt = self
-                .conn
-                .prepare(&sql_tags)
-                .map_err(|e| format!("批量查标签失败: {e}"))?;
-            let rows_iter = stmt
-                .query_map(rusqlite::params_from_iter(obj_ids.iter()), |row| {
-                    Ok((
-                        row.get::<_, String>(0)?, // object_id
-                        row.get::<_, String>(1)?, // category
-                        row.get::<_, String>(2)?, // value
-                    ))
-                })
-                .map_err(|e| format!("批量查标签失败: {e}"))?;
-            for r in rows_iter {
-                let (oid, cat, val) = r.map_err(|e| format!("读取标签行失败: {e}"))?;
-                tag_map.entry(oid).or_default().push((cat, val));
-            }
-        }
-
-        // 批量查图片数量
-        let sql_count = format!(
-            "SELECT object_id, COUNT(*) AS cnt FROM images WHERE object_id IN ({placeholders}) GROUP BY object_id"
-        );
         let mut count_map: HashMap<String, i64> = HashMap::new();
-        {
-            let mut stmt = self
-                .conn
-                .prepare(&sql_count)
-                .map_err(|e| format!("批量查图片数失败: {e}"))?;
-            let rows_iter = stmt
-                .query_map(rusqlite::params_from_iter(obj_ids.iter()), |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-                })
-                .map_err(|e| format!("批量查图片数失败: {e}"))?;
-            for r in rows_iter {
-                let (oid, cnt) = r.map_err(|e| format!("读取图片数失败: {e}"))?;
-                count_map.insert(oid, cnt);
-            }
-        }
-
-        // 批量查首图路径
-        let sql_first = format!(
-            r#"SELECT object_id, filepath FROM (
-                    SELECT object_id, filepath,
-                           ROW_NUMBER() OVER (
-                               PARTITION BY object_id
-                               ORDER BY sort_order, filename
-                           ) AS rn
-                    FROM images
-                    WHERE object_id IN ({placeholders})
-                ) WHERE rn = 1"#
-        );
         let mut first_map: HashMap<String, String> = HashMap::new();
-        {
-            let mut stmt = self
-                .conn
-                .prepare(&sql_first)
-                .map_err(|e| format!("批量查首图失败: {e}"))?;
-            let rows_iter = stmt
-                .query_map(rusqlite::params_from_iter(obj_ids.iter()), |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })
-                .map_err(|e| format!("批量查首图失败: {e}"))?;
-            for r in rows_iter {
-                let (oid, fp) = r.map_err(|e| format!("读取首图失败: {e}"))?;
-                first_map.insert(oid, fp);
+
+        for chunk in obj_ids.chunks(IN_CHUNK_SIZE) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+
+            // 批量查 tags
+            let sql_tags = format!(
+                "SELECT object_id, category, value FROM tags WHERE object_id IN ({placeholders})"
+            );
+            {
+                let mut stmt = self
+                    .conn
+                    .prepare(&sql_tags)
+                    .map_err(|e| format!("批量查标签失败: {e}"))?;
+                let rows_iter = stmt
+                    .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_err(|e| format!("批量查标签失败: {e}"))?;
+                for r in rows_iter {
+                    let (oid, cat, val) = r.map_err(|e| format!("读取标签行失败: {e}"))?;
+                    tag_map.entry(oid).or_default().push((cat, val));
+                }
+            }
+
+            // 批量查图片数量
+            let sql_count = format!(
+                "SELECT object_id, COUNT(*) AS cnt FROM images WHERE object_id IN ({placeholders}) GROUP BY object_id"
+            );
+            {
+                let mut stmt = self
+                    .conn
+                    .prepare(&sql_count)
+                    .map_err(|e| format!("批量查图片数失败: {e}"))?;
+                let rows_iter = stmt
+                    .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                    })
+                    .map_err(|e| format!("批量查图片数失败: {e}"))?;
+                for r in rows_iter {
+                    let (oid, cnt) = r.map_err(|e| format!("读取图片数失败: {e}"))?;
+                    count_map.insert(oid, cnt);
+                }
+            }
+
+            // 批量查首图路径
+            let sql_first = format!(
+                r#"SELECT object_id, filepath FROM (
+                        SELECT object_id, filepath,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY object_id
+                                   ORDER BY sort_order, filename
+                               ) AS rn
+                        FROM images
+                        WHERE object_id IN ({placeholders})
+                    ) WHERE rn = 1"#
+            );
+            {
+                let mut stmt = self
+                    .conn
+                    .prepare(&sql_first)
+                    .map_err(|e| format!("批量查首图失败: {e}"))?;
+                let rows_iter = stmt
+                    .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .map_err(|e| format!("批量查首图失败: {e}"))?;
+                for r in rows_iter {
+                    let (oid, fp) = r.map_err(|e| format!("读取首图失败: {e}"))?;
+                    first_map.insert(oid, fp);
+                }
             }
         }
 
@@ -572,90 +785,82 @@ impl Database {
         Ok(result)
     }
 
-    pub fn get_all_objects(&self, include_r18: bool) -> Result<Vec<AssembledObject>, String> {
-        let sql = "SELECT o.*, s.name AS series_name FROM objects o \
-                   LEFT JOIN series s ON o.series_id = s.id \
-                   ORDER BY o.created_at DESC";
-        let mut stmt = self
-            .conn
-            .prepare(sql)
-            .map_err(|e| format!("查询全部对象失败: {e}"))?;
-        let rows: Vec<ObjectRow> = stmt
-            .query_map([], ObjectRow::from_row)
-            .map_err(|e| format!("查询全部对象失败: {e}"))?
-            .filter_map(|r| r.ok())
-            .collect();
-        self.assemble_objects(&rows, include_r18)
-    }
-
-    pub fn search_objects(
+    /// 统一对象查询：R-18、关键字搜索、系列筛选与多类别标签筛选全部下推至 SQL
+    pub fn query_objects(
         &self,
-        keyword: &str,
+        keyword: Option<&str>,
+        series_names: &[String],
+        tag_filters: &HashMap<String, Vec<String>>,
         include_r18: bool,
     ) -> Result<Vec<AssembledObject>, String> {
-        // 转义 LIKE 通配符
-        let escaped = keyword
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let pattern = format!("%{escaped}%");
-        let sql = r#"
-            SELECT DISTINCT o.*, s.name AS series_name FROM objects o
-            LEFT JOIN tags t ON t.object_id = o.id
-            LEFT JOIN series s ON o.series_id = s.id
-            WHERE o.name LIKE ? ESCAPE '\' OR t.value LIKE ? ESCAPE '\' OR s.name LIKE ? ESCAPE '\'
-            ORDER BY o.created_at DESC
-        "#;
-        let mut stmt = self
-            .conn
-            .prepare(sql)
-            .map_err(|e| format!("搜索对象失败: {e}"))?;
-        let rows: Vec<ObjectRow> = stmt
-            .query_map(params![pattern, pattern, pattern], ObjectRow::from_row)
-            .map_err(|e| format!("搜索对象失败: {e}"))?
-            .filter_map(|r| r.ok())
-            .collect();
-        self.assemble_objects(&rows, include_r18)
-    }
-
-    pub fn filter_by_tags(
-        &self,
-        filters: &HashMap<String, Vec<String>>,
-        include_r18: bool,
-    ) -> Result<Vec<AssembledObject>, String> {
-        let all = self.get_all_objects(include_r18)?;
-        if filters.is_empty() {
-            return Ok(all);
-        }
-        Ok(filter_assembled_by_tags(all, filters))
-    }
-
-    /// 按系列名筛选对象（供侧栏系列筛选用）
-    pub fn get_objects_by_series_names(
-        &self,
-        names: &[String],
-        include_r18: bool,
-    ) -> Result<Vec<AssembledObject>, String> {
-        if names.is_empty() {
-            return self.get_all_objects(include_r18);
-        }
-        let placeholders = vec!["?"; names.len()].join(",");
-        let sql = format!(
-            r#"SELECT DISTINCT o.*, s.name AS series_name FROM objects o
-               LEFT JOIN series s ON o.series_id = s.id
-               WHERE s.name IN ({placeholders})
-               ORDER BY o.created_at DESC"#
+        let mut sql = String::from(
+            "SELECT o.*, s.name AS series_name FROM objects o \
+             LEFT JOIN series s ON o.series_id = s.id WHERE 1=1",
         );
+        let mut params_vec: Vec<rusqlite::types::Value> = Vec::new();
+
+        if !include_r18 {
+            sql.push_str(
+                " AND NOT EXISTS (SELECT 1 FROM tags tr \
+                  WHERE tr.object_id = o.id AND tr.category = 'r18' AND tr.value = 'true')",
+            );
+        }
+
+        if let Some(kw) = keyword.filter(|k| !k.is_empty()) {
+            let escaped = kw
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let pattern = format!("%{escaped}%");
+            sql.push_str(
+                " AND (o.name LIKE ? ESCAPE '\\' OR s.name LIKE ? ESCAPE '\\' \
+                  OR EXISTS (SELECT 1 FROM tags tk WHERE tk.object_id = o.id AND tk.value LIKE ? ESCAPE '\\'))",
+            );
+            params_vec.push(rusqlite::types::Value::Text(pattern.clone()));
+            params_vec.push(rusqlite::types::Value::Text(pattern.clone()));
+            params_vec.push(rusqlite::types::Value::Text(pattern));
+        }
+
+        if !series_names.is_empty() {
+            let ph = vec!["?"; series_names.len()].join(",");
+            sql.push_str(&format!(" AND s.name IN ({ph})"));
+            for s in series_names {
+                params_vec.push(rusqlite::types::Value::Text(s.clone()));
+            }
+        }
+
+        let mut cats: Vec<(&String, &Vec<String>)> = tag_filters
+            .iter()
+            .filter(|(_, vals)| !vals.is_empty())
+            .collect();
+        cats.sort_by(|a, b| a.0.cmp(b.0));
+        for (cat, vals) in cats {
+            let ph = vec!["?"; vals.len()].join(",");
+            sql.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM tags tf WHERE tf.object_id = o.id AND tf.category = ? AND tf.value IN ({ph}))"
+            ));
+            params_vec.push(rusqlite::types::Value::Text(cat.clone()));
+            for v in vals {
+                params_vec.push(rusqlite::types::Value::Text(v.clone()));
+            }
+        }
+
+        sql.push_str(" ORDER BY o.created_at DESC");
+
         let mut stmt = self
             .conn
             .prepare(&sql)
-            .map_err(|e| format!("按系列查询失败: {e}"))?;
+            .map_err(|e| format!("查询对象失败: {e}"))?;
         let rows: Vec<ObjectRow> = stmt
-            .query_map(rusqlite::params_from_iter(names.iter()), ObjectRow::from_row)
-            .map_err(|e| format!("按系列查询失败: {e}"))?
+            .query_map(rusqlite::params_from_iter(params_vec), ObjectRow::from_row)
+            .map_err(|e| format!("查询对象失败: {e}"))?
             .filter_map(|r| r.ok())
             .collect();
         self.assemble_objects(&rows, include_r18)
+    }
+
+    pub fn get_all_objects(&self, include_r18: bool) -> Result<Vec<AssembledObject>, String> {
+        self.query_objects(None, &[], &HashMap::new(), include_r18)
     }
 
     /// 按系列 ID 取全部卷（卷号升序、无卷号殿后），供详情页分卷导航
@@ -664,13 +869,21 @@ impl Database {
         series_id: &str,
         include_r18: bool,
     ) -> Result<Vec<AssembledObject>, String> {
-        let sql = r#"SELECT o.*, s.name AS series_name FROM objects o
-                     LEFT JOIN series s ON o.series_id = s.id
-                     WHERE o.series_id = ?
-                     ORDER BY CASE WHEN o.volume IS NULL THEN 1 ELSE 0 END, o.volume, o.created_at"#;
+        let mut sql = String::from(
+            "SELECT o.*, s.name AS series_name FROM objects o \
+             LEFT JOIN series s ON o.series_id = s.id \
+             WHERE o.series_id = ?",
+        );
+        if !include_r18 {
+            sql.push_str(
+                " AND NOT EXISTS (SELECT 1 FROM tags tr \
+                  WHERE tr.object_id = o.id AND tr.category = 'r18' AND tr.value = 'true')",
+            );
+        }
+        sql.push_str(" ORDER BY CASE WHEN o.volume IS NULL THEN 1 ELSE 0 END, o.volume, o.created_at");
         let mut stmt = self
             .conn
-            .prepare(sql)
+            .prepare(&sql)
             .map_err(|e| format!("查询系列分卷失败: {e}"))?;
         let rows: Vec<ObjectRow> = stmt
             .query_map(params![series_id], ObjectRow::from_row)
@@ -831,6 +1044,40 @@ impl Database {
         Ok(())
     }
 
+    pub fn get_all_tag_values_grouped(
+        &self,
+        categories: &[&str],
+    ) -> Result<HashMap<String, Vec<String>>, String> {
+        let mut out: HashMap<String, Vec<String>> = categories
+            .iter()
+            .map(|&c| (c.to_string(), Vec::new()))
+            .collect();
+        if categories.is_empty() {
+            return Ok(out);
+        }
+        let ph = vec!["?"; categories.len()].join(",");
+        let sql = format!(
+            "SELECT DISTINCT category, value FROM tags WHERE category IN ({ph}) ORDER BY category, value"
+        );
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
+            .map_err(|e| format!("批量查询标签值失败: {e}"))?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(categories.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("批量查询标签值失败: {e}"))?;
+        for r in rows {
+            let (cat, val) = r.map_err(|e| format!("读取标签值失败: {e}"))?;
+            if let Some(list) = out.get_mut(&cat) {
+                list.push(val);
+            }
+        }
+        Ok(out)
+    }
+
+    #[cfg(test)]
     pub fn get_all_tag_values(&self, category: &str) -> Result<Vec<String>, String> {
         let mut stmt = self
             .conn
@@ -846,6 +1093,22 @@ impl Database {
 
     // ── 图片 ──────────────────────────────────────────────────────────────────
 
+    pub fn get_all_images_grouped(&self) -> Result<HashMap<String, Vec<ImageRow>>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT * FROM images ORDER BY object_id, sort_order, filename")
+            .map_err(|e| format!("批量查询图片失败: {e}"))?;
+        let rows = stmt
+            .query_map([], ImageRow::from_row)
+            .map_err(|e| format!("批量查询图片失败: {e}"))?;
+        let mut out: HashMap<String, Vec<ImageRow>> = HashMap::new();
+        for r in rows {
+            let img = r.map_err(|e| format!("读取图片行失败: {e}"))?;
+            out.entry(img.object_id.clone()).or_default().push(img);
+        }
+        Ok(out)
+    }
+
     pub fn add_image(
         &self,
         img_id: &str,
@@ -856,7 +1119,7 @@ impl Database {
     ) -> Result<(), String> {
         self.conn
             .execute(
-                "INSERT OR IGNORE INTO images(id,object_id,filename,filepath,sort_order) VALUES(?,?,?,?,?)",
+                "INSERT INTO images(id,object_id,filename,filepath,sort_order) VALUES(?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
                 params![img_id, obj_id, filename, filepath, sort_order],
             )
             .map_err(|e| format!("添加图片失败: {e}"))?;
@@ -1003,32 +1266,6 @@ impl Database {
 
 // ── Row 映射 trait ────────────────────────────────────────────────────────────
 
-/// 内存标签过滤（各筛选条件取 AND、条件内取 OR），供 filter_by_tags
-/// 与"系列 + 标签"组合筛选复用
-pub fn filter_assembled_by_tags(
-    list: Vec<AssembledObject>,
-    filters: &HashMap<String, Vec<String>>,
-) -> Vec<AssembledObject> {
-    list.into_iter()
-        .filter(|obj| {
-            for (cat, values) in filters {
-                if values.is_empty() {
-                    continue;
-                }
-                let obj_vals: Vec<String> = match obj.tags.0.get(cat) {
-                    Some(TagValue::List(v)) => v.clone(),
-                    Some(TagValue::Bool(true)) => vec!["true".to_string()],
-                    _ => Vec::new(),
-                };
-                if !values.iter().any(|v| obj_vals.contains(v)) {
-                    return false;
-                }
-            }
-            true
-        })
-        .collect()
-}
-
 pub trait FromRow: Sized {
     fn from_row(row: &Row) -> rusqlite::Result<Self>;
 }
@@ -1169,7 +1406,7 @@ mod tests {
         let db = Database::open(path.to_str().unwrap()).unwrap();
         assert!(table_exists(&db.conn, "series"), "迁移应创建 series 表");
         assert!(table_exists(&db.conn, "bookmarks"), "迁移应创建 bookmarks 表");
-        assert_eq!(user_version(&db.conn), 4, "应迁移到最新版本 v4");
+        assert_eq!(user_version(&db.conn), LATEST_SCHEMA_VERSION, "应迁移到最新版本 v5");
         // 老数据未丢
         let obj = db.get_object_opt("o1").unwrap().unwrap();
         assert_eq!(obj.name, "老对象");
@@ -1193,7 +1430,7 @@ mod tests {
     }
 
     /// 全新库：基线 DDL + 增量步骤一次到位
-    /// 老库升级路径：v3 库跳过基线 DDL，v4 必须补齐索引、去重并清孤儿
+    /// 老库升级路径：v3 库跳过基线 DDL，v4/v5 必须补齐索引、去重并清孤儿
     #[test]
     fn migrate_v4_dedupes_tags_and_adds_missing_indexes() {
         let d = tmp_db("v4");
@@ -1233,7 +1470,7 @@ mod tests {
         }
 
         let db = Database::open(d.to_str().unwrap()).unwrap();
-        assert_eq!(user_version(&db.conn), 4, "应迁移到 v4");
+        assert_eq!(user_version(&db.conn), LATEST_SCHEMA_VERSION, "应迁移到 v5");
 
         // 重复标签去重
         let t = db.get_tags("o1").unwrap();
@@ -1264,7 +1501,7 @@ mod tests {
         for t in ["config", "objects", "tags", "images", "series", "bookmarks"] {
             assert!(table_exists(&db.conn, t), "表 {t} 应存在");
         }
-        assert_eq!(user_version(&db.conn), 4, "应迁移到最新版本 v4");
+        assert_eq!(user_version(&db.conn), LATEST_SCHEMA_VERSION, "应迁移到最新版本 v5");
     }
 
     /// 二次打开应直接跳过迁移且不破坏数据
@@ -1279,7 +1516,7 @@ mod tests {
             db.add_bookmark("oid-1", 3, Some("bk")).unwrap();
         }
         let db2 = Database::open(path.to_str().unwrap()).unwrap();
-        assert_eq!(user_version(&db2.conn), 4, "重开不应再降级或重复迁移");
+        assert_eq!(user_version(&db2.conn), LATEST_SCHEMA_VERSION, "重开不应再降级或重复迁移");
         let series = db2.list_series().unwrap();
         assert_eq!(series.len(), 1);
         assert_eq!(series[0].name, "稳定系列");
@@ -1299,5 +1536,159 @@ mod tests {
         // 新名创建返回新 ID，系列列表两条
         db.get_or_create_series_by_name("系列乙").unwrap();
         assert_eq!(db.list_series().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn add_image_rejects_nonexistent_object_fk() {
+        let path = tmp_db("fkimg");
+        let db = Database::open(path.to_str().unwrap()).unwrap();
+        let res = db.add_image("img-1", "missing-obj", "001.png", "/tmp/001.png", 0);
+        assert!(res.is_err(), "外键不存在时不能被 OR IGNORE 静默吞错");
+    }
+
+    #[test]
+    fn migrate_rejects_future_schema_version() {
+        let path = tmp_db("futurever");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+        }
+        let err = Database::open(path.to_str().unwrap())
+            .err()
+            .expect("未来版本必须拒绝打开");
+        assert!(err.contains("版本过新"), "错误信息应说明版本过新: {err}");
+    }
+
+    #[test]
+    fn migrate_v4_to_v5_backs_up_and_converts_paths_to_relative() {
+        let path = tmp_db("v4tov5");
+        let root_str = if cfg!(target_os = "windows") { r"\\?\D:\MangaLib" } else { "/srv/mangalib" };
+        let clean_root = crate::library_manager::strip_win_verbatim(root_str);
+        let obj_sp = if cfg!(target_os = "windows") { r"\\?\D:\MangaLib\Book A" } else { "/srv/mangalib/Book A" };
+        let img_fp = if cfg!(target_os = "windows") { r"d:\mangalib\Book A\001.PNG" } else { "/srv/mangalib/Book A/001.PNG" };
+        let ext_cov = if cfg!(target_os = "windows") { r"E:\Outside\cover.jpg" } else { "/outside/cover.jpg" };
+
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                r#"
+                PRAGMA user_version = 4;
+                CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT);
+                CREATE TABLE series (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, created_at DATETIME);
+                CREATE TABLE objects (
+                    id TEXT PRIMARY KEY, type TEXT NOT NULL, name TEXT NOT NULL,
+                    source_path TEXT, storage_path TEXT, cover_image TEXT,
+                    last_read_idx INTEGER DEFAULT 0, created_at DATETIME,
+                    series_id TEXT, volume INTEGER
+                );
+                CREATE TABLE tags (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, object_id TEXT NOT NULL,
+                    category TEXT NOT NULL, value TEXT NOT NULL
+                );
+                CREATE TABLE images (
+                    id TEXT PRIMARY KEY, object_id TEXT NOT NULL, filename TEXT NOT NULL,
+                    filepath TEXT NOT NULL, sort_order INTEGER DEFAULT 0, created_at DATETIME
+                );
+                CREATE TABLE bookmarks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, object_id TEXT NOT NULL,
+                    page_idx INTEGER NOT NULL, note TEXT, created_at DATETIME,
+                    UNIQUE(object_id, page_idx)
+                );
+                "#,
+            )
+            .unwrap();
+            conn.execute("INSERT INTO config(key, value) VALUES('storage_root', ?)", params![root_str]).unwrap();
+            conn.execute(
+                "INSERT INTO objects(id, type, name, storage_path, cover_image, last_read_idx) VALUES('o1', 'directory', 'Book A', ?, ?, -3)",
+                params![obj_sp, img_fp],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO objects(id, type, name, storage_path, cover_image) VALUES('o2', 'directory', 'Ext', ?, ?)",
+                params![obj_sp, ext_cov],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO images(id, object_id, filename, filepath, sort_order) VALUES('i1', 'o1', '001.PNG', ?, 0)",
+                params![img_fp],
+            ).unwrap();
+        }
+
+        let db = Database::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(user_version(&db.conn), 5);
+        assert!(std::path::PathBuf::from(format!("{}.bak-v4", path.display())).is_file(), "升级前必须创建 .bak-v4 备份");
+        assert_eq!(db.get_config("storage_root").unwrap().as_deref(), Some(clean_root.as_ref()));
+
+        let o1 = db.get_object_opt("o1").unwrap().unwrap();
+        assert_eq!(o1.storage_path.as_deref(), Some("Book A"));
+        assert_eq!(o1.cover_image.as_deref(), Some("Book A/001.PNG"));
+        assert_eq!(o1.last_read_idx, 0, "负数进度应被归零");
+
+        let o2 = db.get_object_opt("o2").unwrap().unwrap();
+        assert_eq!(o2.cover_image.as_deref(), Some(ext_cov), "库外封面应保留绝对路径");
+
+        let imgs = db.get_images("o1").unwrap();
+        assert_eq!(imgs[0].filepath, "Book A/001.PNG");
+
+        for idx in [
+            "idx_images_object_order",
+            "idx_objects_series_vol",
+            "idx_objects_series_vol_unique",
+            "idx_images_object_filename",
+            "idx_objects_storage_path",
+        ] {
+            let n: i64 = db
+                .conn
+                .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1", [idx], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 1, "缺少 v5 索引: {idx}");
+        }
+    }
+
+    #[test]
+    fn assemble_objects_chunks_over_500_ids() {
+        let path = tmp_db("chunk500");
+        let db = Database::open(path.to_str().unwrap()).unwrap();
+        {
+            let tx = db.conn.unchecked_transaction().unwrap();
+            for i in 0..1200usize {
+                let oid = format!("o-{i:04}");
+                db.create_object(&oid, "directory", &format!("作品{i}"), "src", &format!("Book{i}")).unwrap();
+                db.add_image(&format!("img-{i}"), &oid, "01.png", &format!("Book{i}/01.png"), 0).unwrap();
+                let mut map = HashMap::new();
+                map.insert("author".to_string(), TagValue::List(vec!["批量作者".to_string()]));
+                db.write_tags_in_tx(&oid, &Tags(map)).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let all = db.get_all_objects(true).unwrap();
+        assert_eq!(all.len(), 1200);
+        assert!(all.iter().all(|o| o.image_count == 1 && o.first_image.is_some()));
+    }
+
+    #[test]
+    fn query_objects_pushes_r18_series_and_tags_to_sql() {
+        let path = tmp_db("querypush");
+        let db = Database::open(path.to_str().unwrap()).unwrap();
+        let sid = db.get_or_create_series_by_name("连载系列").unwrap();
+        db.create_object("o1", "directory", "第一卷 冒险", "src", "b1").unwrap();
+        db.set_object_series("o1", Some(&sid), Some(1)).unwrap();
+        let mut m1 = HashMap::new();
+        m1.insert("author".into(), TagValue::List(vec!["张三".into()]));
+        db.set_tags("o1", &Tags(m1)).unwrap();
+
+        db.create_object("o2", "directory", "第二卷 秘辛", "src", "b2").unwrap();
+        db.set_object_series("o2", Some(&sid), Some(2)).unwrap();
+        let mut m2 = HashMap::new();
+        m2.insert("author".into(), TagValue::List(vec!["张三".into()]));
+        m2.insert("r18".into(), TagValue::Bool(true));
+        db.set_tags("o2", &Tags(m2)).unwrap();
+
+        let mut filters = HashMap::new();
+        filters.insert("author".to_string(), vec!["张三".to_string()]);
+        let res_off = db.query_objects(Some("卷"), &["连载系列".into()], &filters, false).unwrap();
+        assert_eq!(res_off.len(), 1);
+        assert_eq!(res_off[0].id, "o1");
+
+        let res_on = db.query_objects(Some("卷"), &["连载系列".into()], &filters, true).unwrap();
+        assert_eq!(res_on.len(), 2);
     }
 }

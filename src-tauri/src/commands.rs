@@ -12,6 +12,7 @@ use tauri::State;
 
 use crate::config::{tag_category_order, THUMBNAIL_SIZE, GRID_THUMB_SIZE, COVER_THUMB_SIZE};
 use crate::db::{AssembledObject, BookmarkRow, ImageRow, SeriesRow, TagValue, Tags, new_uuid};
+use crate::error::AppError;
 use crate::library_manager;
 use crate::service::LibraryService;
 use crate::thumbnail::generate_thumbnail;
@@ -91,6 +92,7 @@ pub struct AddBookmarkBody {
 pub struct StateResponse {
     pub storage_root: Option<String>,
     pub valid: bool,
+    pub supported_extensions: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -300,7 +302,7 @@ fn serialize_image(img: &ImageRow, obj_id: &str) -> ImageSummary {
 }
 
 fn storage_root_of(svc: &LibraryService) -> Option<String> {
-    svc.get_config("storage_root").ok().flatten()
+    svc.cached_storage_root()
 }
 
 fn asset_url(path: &str) -> String {
@@ -316,9 +318,9 @@ fn asset_url(path: &str) -> String {
 
 // ── Tauri Commands ────────────────────────────────────────────────────────────
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_state(svc: State<'_, LibraryService>) -> Result<StateResponse, String> {
-    let root = storage_root_of(&svc);
+    let root = svc.get_config("storage_root").ok().flatten();
     let valid = root
         .as_ref()
         .map(|r| Path::new(r).is_dir() && library_manager::check_writable(r).is_ok())
@@ -326,10 +328,11 @@ pub fn get_state(svc: State<'_, LibraryService>) -> Result<StateResponse, String
     Ok(StateResponse {
         storage_root: root,
         valid,
+        supported_extensions: crate::config::supported_extensions(),
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn setup(svc: State<'_, LibraryService>, body: SetupBody) -> Result<SimpleResult, String> {
     if let Err(e) = library_manager::check_writable(&body.path) {
         return Ok(SimpleResult { ok: false, error: Some(e) });
@@ -346,63 +349,49 @@ pub fn validate_name(body: NameBody) -> Result<SimpleResult, String> {
     }
 }
 
-#[tauri::command]
+fn split_object_filters(
+    filters: Option<HashMap<String, Vec<String>>>,
+) -> (Vec<String>, HashMap<String, Vec<String>>) {
+    let mut series_filter: Vec<String> = Vec::new();
+    let mut tag_filters: HashMap<String, Vec<String>> = HashMap::new();
+    if let Some(map) = filters {
+        for (cat, vals) in map {
+            if vals.is_empty() {
+                continue;
+            }
+            if cat == "series" {
+                series_filter = vals;
+            } else {
+                tag_filters.insert(cat, vals);
+            }
+        }
+    }
+    (series_filter, tag_filters)
+}
+
+#[tauri::command(async)]
 pub fn get_objects(
     svc: State<'_, LibraryService>,
     q: Option<String>,
     include_r18: Option<bool>,
-    filters: Option<String>,
+    filters: Option<HashMap<String, Vec<String>>>,
 ) -> Result<Vec<ObjectSummary>, String> {
     let q = q.unwrap_or_default();
     let include_r18 = include_r18.unwrap_or(false);
-    let filters_str = filters.unwrap_or_else(|| "{}".to_string());
+    let (series_filter, tag_filters) = split_object_filters(filters);
 
-    // 解析筛选 JSON："series" 键走系列筛选，其余为标签类别筛选（可组合）
-    let mut series_filter: Vec<String> = Vec::new();
-    let mut tag_filters: HashMap<String, Vec<String>> = HashMap::new();
-    if !filters_str.is_empty() && filters_str != "{}" {
-        let parsed: serde_json::Value = serde_json::from_str(&filters_str)
-            .map_err(|e| format!("filters 不是合法 JSON: {e}"))?;
-        if let Some(obj) = parsed.as_object() {
-            for (cat, val) in obj {
-                if let Some(arr) = val.as_array() {
-                    let vals: Vec<String> = arr
-                        .iter()
-                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                        .collect();
-                    if cat == "series" {
-                        series_filter = vals;
-                    } else {
-                        tag_filters.insert(cat.clone(), vals);
-                    }
-                }
-            }
-        }
-    }
-
-    let objects = if !q.is_empty() {
-        // 搜索与筛选可共存：结果取交集（原实现只走搜索，筛选被丢弃）
-        svc.search_objects_filtered(&q, &series_filter, &tag_filters, include_r18)?
-    } else if !series_filter.is_empty() {
-        svc.filter_by_series(&series_filter, &tag_filters, include_r18)?
-    } else if !tag_filters.is_empty() {
-        svc.filter_by_tags(&tag_filters, include_r18)?
-    } else {
-        svc.get_all_objects(include_r18)?
-    };
-
+    let objects = svc.query_objects(&q, &series_filter, &tag_filters, include_r18)?;
     Ok(objects.iter().map(serialize_object).collect())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_object_detail(
     svc: State<'_, LibraryService>,
     oid: String,
 ) -> Result<ObjectDetail, String> {
-    let obj = svc
-        .get_object(&oid)?
+    let (obj, images) = svc
+        .get_object_with_images(&oid)?
         .ok_or("对象不存在")?;
-    let images = svc.get_images(&oid)?;
     let image_count = images.len() as i64;
     let detail = ObjectDetail {
         id: obj.id.clone(),
@@ -428,22 +417,19 @@ pub fn get_object_detail(
     Ok(detail)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_tag_values(
     svc: State<'_, LibraryService>,
 ) -> Result<HashMap<String, Vec<String>>, String> {
-    let mut result = HashMap::new();
-    for cat in tag_category_order() {
-        if cat == "r18" {
-            continue;
-        }
-        let vals = svc.get_tag_values(cat)?;
-        result.insert(cat.to_string(), vals);
-    }
-    Ok(result)
+    let cats: Vec<&str> = tag_category_order()
+        .iter()
+        .copied()
+        .filter(|&c| c != "r18")
+        .collect();
+    svc.get_all_tag_values(&cats)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn update_object(
     svc: State<'_, LibraryService>,
     oid: String,
@@ -462,7 +448,18 @@ pub fn update_object(
     Ok(SimpleResult { ok: true, error: None })
 }
 
-#[tauri::command]
+/// 从本地文件设置封面：校验并复制到对象存储目录内，杜绝将任意库外路径写入 cover_image。
+#[tauri::command(async)]
+pub fn set_cover_from_file(
+    svc: State<'_, LibraryService>,
+    oid: String,
+    path: String,
+) -> Result<SimpleResult, AppError> {
+    svc.set_cover_from_file(&oid, &path)?;
+    Ok(SimpleResult { ok: true, error: None })
+}
+
+#[tauri::command(async)]
 pub fn set_last_read(
     svc: State<'_, LibraryService>,
     oid: String,
@@ -474,7 +471,7 @@ pub fn set_last_read(
 
 // ── 系列 ──────────────────────────────────────────────────────────────────────
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_series(
     svc: State<'_, LibraryService>,
 ) -> Result<Vec<SeriesRow>, String> {
@@ -483,7 +480,7 @@ pub fn get_series(
 
 // ── 书签 ──────────────────────────────────────────────────────────────────────
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_bookmarks(
     svc: State<'_, LibraryService>,
     oid: String,
@@ -491,7 +488,7 @@ pub fn list_bookmarks(
     svc.list_bookmarks(&oid)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn add_bookmark(
     svc: State<'_, LibraryService>,
     body: AddBookmarkBody,
@@ -499,7 +496,7 @@ pub fn add_bookmark(
     svc.add_bookmark(&body.obj_id, body.page_idx, body.note.as_deref())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn remove_bookmark(
     svc: State<'_, LibraryService>,
     id: i64,
@@ -508,32 +505,29 @@ pub fn remove_bookmark(
     Ok(SimpleResult { ok: true, error: None })
 }
 
-/// 正在执行中的删除任务数（含文件删除阶段）。
-/// 窗口关闭事件读取此计数决定是否弹退出确认。
-static DELETING_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-pub fn deletions_in_progress() -> usize {
-    DELETING_COUNT.load(std::sync::atomic::Ordering::SeqCst)
+/// 判断路径是否严格位于权威 `storage_root` 之内（Fail-Closed：未配置或读库失败一律返回 false）。
+pub fn is_path_within_storage_root(svc: &LibraryService, path: &str) -> bool {
+    let Ok(Some(root)) = svc.get_config("storage_root") else {
+        return false;
+    };
+    if root.trim().is_empty() {
+        return false;
+    }
+    library_manager::is_relative_to(path, &root)
 }
 
 /// async：文件删除可能持续数秒（大目录/机械盘），跑独立线程保证
-/// 主线程可继续处理窗口事件（含关闭确认），并维持 DELETING_COUNT 计数
+/// 主线程可继续处理窗口事件（含关闭确认），由 LibraryService::active_deletes 守卫计数。
 #[tauri::command(async)]
 pub fn delete_object(
     svc: State<'_, LibraryService>,
     oid: String,
     delete_files: Option<bool>,
 ) -> Result<DeleteResult, String> {
-    use std::sync::atomic::Ordering;
-    DELETING_COUNT.fetch_add(1, Ordering::SeqCst);
-    let result = (|| {
-        let delete_files = delete_files.unwrap_or(false);
-        let root = storage_root_of(&svc);
-        let warnings = svc.delete_object(&oid, delete_files, root.as_deref())?;
-        Ok(DeleteResult { ok: true, warnings })
-    })();
-    DELETING_COUNT.fetch_sub(1, Ordering::SeqCst);
-    result
+    let delete_files = delete_files.unwrap_or(false);
+    // 传 None 让 service::delete_object 在锁内直接读取权威 storage_root，避免吞错降级
+    let warnings = svc.delete_object(&oid, delete_files, None)?;
+    Ok(DeleteResult { ok: true, warnings })
 }
 
 /// 重活命令标记 async：在独立线程执行而非 UI 主线程，
@@ -601,7 +595,7 @@ pub fn migrate(
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_config_value(
     svc: State<'_, LibraryService>,
     key: String,
@@ -619,7 +613,7 @@ fn is_writable_config_key(key: &str) -> bool {
     !k.is_empty() && k.len() <= 64 && k.starts_with("ui_")
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_config_value(
     svc: State<'_, LibraryService>,
     body: ConfigBody,
@@ -659,10 +653,10 @@ pub fn resolve_image_url(svc: &LibraryService, url: &str) -> Result<(String, Opt
 
     match kind {
         "cover" => {
-            let obj = svc
-                .get_object(oid)?
+            let info = svc
+                .get_cover_info(oid)?
                 .ok_or("对象不存在")?;
-            let cover = svc.resolve_cover(&obj).ok_or("无封面")?;
+            let cover = info.resolve_file().ok_or("无封面")?;
             // .thumb 封面（源目录自带的封面缩略图）本身就是缩放好的小图，
             // 直出原图，跳过缩略图生成；其余封面正常走缩略图管线
             let is_thumb = Path::new(&cover)
@@ -744,14 +738,23 @@ pub fn prune_thumb_cache(
     Ok(PruneResult { ok: true, removed, freed_bytes: freed })
 }
 
+fn resolve_series_volumes(
+    svc: &LibraryService,
+    sid: &str,
+    include_r18: Option<bool>,
+) -> Result<Vec<ObjectSummary>, String> {
+    let objects = svc.get_series_volumes(sid, include_r18.unwrap_or(false))?;
+    Ok(objects.iter().map(serialize_object).collect())
+}
+
 /// 按系列 ID 取全部分卷（详情页侧栏分卷导航）
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_series_volumes(
     svc: State<'_, LibraryService>,
     sid: String,
+    include_r18: Option<bool>,
 ) -> Result<Vec<ObjectSummary>, String> {
-    let objects = svc.get_series_volumes(&sid, true)?;
-    Ok(objects.iter().map(serialize_object).collect())
+    resolve_series_volumes(&svc, &sid, include_r18)
 }
 
 /// 库校验（只读报告）。文件系统遍历可能耗时，标记 async。
@@ -772,7 +775,7 @@ pub fn apply_verify_fixes(
 }
 
 /// 在系统资源管理器中打开对象的存储目录（Windows: explorer 选中该文件夹）
-#[tauri::command]
+#[tauri::command(async)]
 pub fn open_in_explorer(
     app: tauri::AppHandle,
     svc: State<'_, LibraryService>,
@@ -782,12 +785,20 @@ pub fn open_in_explorer(
         .get_object(&oid)?
         .ok_or("对象不存在")?;
     let path = obj.storage_path.ok_or("该对象没有存储目录")?;
+    if !is_path_within_storage_root(&svc, &path) {
+        return Err("存储目录不在当前图库根目录之内，已拒绝打开".to_string());
+    }
     if !Path::new(&path).is_dir() {
         return Err(format!("目录不存在：{path}"));
     }
+    let display_path = if cfg!(target_os = "windows") {
+        path.strip_prefix(r"\\?\").unwrap_or(&path).to_string()
+    } else {
+        path
+    };
     use tauri_plugin_opener::OpenerExt;
     app.opener()
-        .reveal_item_in_dir(path)
+        .reveal_item_in_dir(display_path)
         .map_err(|e| format!("打开资源管理器失败: {e}"))
 }
 
@@ -850,6 +861,7 @@ mod tests {
             .unwrap();
         fs::create_dir_all(d.join("storage")).unwrap();
         let svc = LibraryService::new(d.join("lib.db").to_str().unwrap()).unwrap();
+        svc.set_config("storage_root", d.join("storage").to_str().unwrap()).unwrap();
         let oid = uuid::Uuid::new_v4().to_string();
         svc.import_directory(
             &oid,
@@ -918,5 +930,117 @@ mod tests {
         let p: ObjectPatch = serde_json::from_str(r#"{"volume":5}"#).unwrap();
         assert_eq!(p.series_name, None);
         assert_eq!(p.volume, Some(Some(5)));
+    }
+
+    #[test]
+    fn state_response_includes_supported_extensions_without_dots() {
+        let exts = crate::config::supported_extensions();
+        assert!(!exts.is_empty());
+        assert!(exts.iter().all(|e| !e.starts_with('.')));
+        assert!(exts.contains(&"jpg".to_string()));
+        assert!(exts.contains(&"tiff".to_string()));
+        let resp = StateResponse {
+            storage_root: Some("/lib".into()),
+            valid: true,
+            supported_extensions: exts,
+        };
+        let json = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json["valid"], true);
+        assert!(json["supported_extensions"].is_array());
+    }
+
+    #[test]
+    fn app_error_serializes_with_code_and_message() {
+        let err = crate::error::AppError::permission_denied("越出图库目录");
+        let json = serde_json::to_value(&err).unwrap();
+        assert_eq!(json["code"], "PERMISSION_DENIED");
+        assert_eq!(json["message"], "越出图库目录");
+    }
+
+    #[test]
+    fn storage_root_boundary_is_fail_closed() {
+        let d = std::env::temp_dir().join(format!("ms_bound_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(d.join("storage/book")).unwrap();
+        fs::create_dir_all(d.join("outside")).unwrap();
+        let inside_file = d.join("storage/book/a.png");
+        let outside_file = d.join("outside/secret.txt");
+        fs::write(&inside_file, b"x").unwrap();
+        fs::write(&outside_file, b"secret").unwrap();
+
+        let svc = LibraryService::new(d.join("lib.db").to_str().unwrap()).unwrap();
+        // 未配置 storage_root 时必须 Fail-Closed 拒绝
+        assert!(!is_path_within_storage_root(&svc, inside_file.to_str().unwrap()));
+
+        svc.set_config("storage_root", d.join("storage").to_str().unwrap()).unwrap();
+        assert!(is_path_within_storage_root(&svc, inside_file.to_str().unwrap()));
+        assert!(!is_path_within_storage_root(&svc, outside_file.to_str().unwrap()));
+    }
+
+    #[test]
+    fn series_volumes_hides_r18_by_default() {
+        use crate::db::{TagValue, Tags};
+        let d = std::env::temp_dir().join(format!("ms_cmd_r18_{}", uuid::Uuid::new_v4()));
+        let src1 = d.join("src1");
+        let src2 = d.join("src2");
+        let root = d.join("storage");
+        fs::create_dir_all(&src1).unwrap();
+        fs::create_dir_all(&src2).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let px = image::RgbImage::from_pixel(4, 4, image::Rgb([10, 20, 30]));
+        px.save(src1.join("1.png")).unwrap();
+        px.save(src2.join("1.png")).unwrap();
+
+        let svc = LibraryService::new(d.join("lib.db").to_str().unwrap()).unwrap();
+        svc.import_directory(
+            "vol-normal",
+            "正常卷",
+            &Tags::default(),
+            src1.to_str().unwrap(),
+            root.to_str().unwrap(),
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut r18_map = std::collections::HashMap::new();
+        r18_map.insert("r18".to_string(), TagValue::Bool(true));
+        svc.import_directory(
+            "vol-r18",
+            "R18卷",
+            &Tags(r18_map),
+            src2.to_str().unwrap(),
+            root.to_str().unwrap(),
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        svc.set_series_for_object("vol-normal", Some("测试系列"), Some(1)).unwrap();
+        svc.set_series_for_object("vol-r18", Some("测试系列"), Some(2)).unwrap();
+        let sid = svc.list_series().unwrap()[0].id.clone();
+
+        let hidden = resolve_series_volumes(&svc, &sid, None).unwrap();
+        assert_eq!(hidden.len(), 1);
+        assert_eq!(hidden[0].id, "vol-normal");
+
+        let explicit_off = resolve_series_volumes(&svc, &sid, Some(false)).unwrap();
+        assert_eq!(explicit_off.len(), 1);
+
+        let shown = resolve_series_volumes(&svc, &sid, Some(true)).unwrap();
+        assert_eq!(shown.len(), 2);
+    }
+
+    #[test]
+    fn get_objects_accepts_structured_filters_map() {
+        let json = serde_json::json!({
+            "series": ["系列A"],
+            "author": ["作者甲", "作者乙"],
+            "empty": []
+        });
+        let map: HashMap<String, Vec<String>> = serde_json::from_value(json).unwrap();
+        let (series_filter, tag_filters) = split_object_filters(Some(map));
+        assert_eq!(series_filter, vec!["系列A".to_string()]);
+        assert_eq!(tag_filters.get("author").unwrap(), &vec!["作者甲".to_string(), "作者乙".to_string()]);
+        assert!(!tag_filters.contains_key("empty"));
     }
 }

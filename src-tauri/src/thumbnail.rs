@@ -2,12 +2,43 @@
 //!
 //! 策略：等比缩放后居中裁剪到目标尺寸，JPEG 缓存，文件名混入 mtime+size 自动失效。
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use image::{DynamicImage, ImageDecoder, ImageFormat};
 use sha2::{Digest, Sha256};
+
+/// 单图解码最大尺寸与内存上限，防御高分辨率图/恶意图炸弹导致 OOM
+const MAX_DECODE_WIDTH: u32 = 20_000;
+const MAX_DECODE_HEIGHT: u32 = 20_000;
+const MAX_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
+
+type InFlightEntry = Arc<(Mutex<bool>, Condvar)>;
+
+fn in_flight_map() -> &'static Mutex<HashMap<String, InFlightEntry>> {
+    static IN_FLIGHT_THUMBS: OnceLock<Mutex<HashMap<String, InFlightEntry>>> = OnceLock::new();
+    IN_FLIGHT_THUMBS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct InFlightGuard {
+    key: String,
+    entry: InFlightEntry,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = in_flight_map().lock() {
+            map.remove(&self.key);
+        }
+        if let Ok(mut done) = self.entry.0.lock() {
+            *done = true;
+        }
+        self.entry.1.notify_all();
+    }
+}
 
 use crate::config::{COVER_THUMB_SIZE, GRID_THUMB_SIZE, THUMBNAIL_SIZE, THUMB_CACHE_DIR, is_supported_image};
 
@@ -21,11 +52,12 @@ pub fn get_thumb_cache_dir(base_dir: &str) -> String {
 /// v2：解码时应用 EXIF 方向（v1 生成的带旋转标记照片缩略图方向错误）
 const THUMB_GEN_VERSION: u32 = 2;
 
-/// 缓存前缀（基于生成器版本+源路径+尺寸的 hash，不含 mtime），
-/// 用于按路径精确清理所有版本；版本参与哈希保证算法升级后旧缓存不再命中
+/// 缓存前缀（基于生成器版本+词法规范化源路径+尺寸的 hash，不含 mtime），
+/// 用于按路径精确清理所有版本；词法规范化消除 Windows 盘符大小写/斜杠/`\\?\` 差异
 fn thumb_prefix(cache_dir: &str, source_path: &str, size: (u32, u32)) -> PathBuf {
+    let norm = crate::library_manager::normalize_lexical_key(source_path);
     let mut hasher = Sha256::new();
-    hasher.update(format!("v{THUMB_GEN_VERSION}:{source_path}{size:?}").as_bytes());
+    hasher.update(format!("v{THUMB_GEN_VERSION}:{norm}{size:?}").as_bytes());
     let h = hex::encode(&hasher.finalize()[..16]);
     Path::new(cache_dir).join(h)
 }
@@ -65,6 +97,7 @@ pub fn cached_thumb_path(
 
 /// 生成缩略图，返回缓存路径；失败返回 None。
 /// 策略：等比缩放后居中裁剪到目标尺寸，不填充任何背景色。
+/// 内置 singleflight 去重 + 解码尺寸/内存上限 + 唯一临时后缀，消除并发重算与 OOM 风险。
 pub fn generate_thumbnail(
     source_path: &str,
     cache_dir: &str,
@@ -84,13 +117,49 @@ pub fn generate_thumbnail(
     }
 
     let thumb_path = thumb_path(cache_dir, source_path, size);
-    if thumb_path.exists() {
+    if thumb_path.is_file() {
         return Some(thumb_path.to_string_lossy().to_string());
     }
 
-    // 读取图片：image::open 不会应用 EXIF 方向，需显式读取并应用，
-    // 否则带旋转标记的照片（常见于手机拍摄）缩略图方向错误
-    let reader = image::ImageReader::open(source_path).ok()?;
+    let thumb_key = thumb_path.to_string_lossy().to_string();
+    let mut is_leader = false;
+    let entry: InFlightEntry = {
+        let mut map = in_flight_map().lock().ok()?;
+        if let Some(existing) = map.get(&thumb_key) {
+            Arc::clone(existing)
+        } else {
+            let created = Arc::new((Mutex::new(false), Condvar::new()));
+            map.insert(thumb_key.clone(), Arc::clone(&created));
+            is_leader = true;
+            created
+        }
+    };
+
+    if !is_leader {
+        let mut done = entry.0.lock().ok()?;
+        while !*done {
+            done = entry.1.wait(done).ok()?;
+        }
+        return if thumb_path.is_file() { Some(thumb_key) } else { None };
+    }
+
+    let _guard = InFlightGuard {
+        key: thumb_key.clone(),
+        entry,
+    };
+
+    // 二次检查缓存：抢占 leader 前可能刚落盘
+    if thumb_path.is_file() {
+        return Some(thumb_key);
+    }
+
+    // 读取图片：限制最大尺寸与解码内存防 OOM；显式读取并应用 EXIF 方向
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_WIDTH);
+    limits.max_image_height = Some(MAX_DECODE_HEIGHT);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    let mut reader = image::ImageReader::open(source_path).ok()?;
+    reader.limits(limits);
     let mut decoder = reader.into_decoder().ok()?;
     let orientation = decoder
         .orientation()
@@ -101,6 +170,9 @@ pub fn generate_thumbnail(
 
     let (target_w, target_h) = size;
     let (src_w, src_h) = (img.width(), img.height());
+    if src_w == 0 || src_h == 0 || target_w == 0 || target_h == 0 {
+        return None;
+    }
 
     // 等比缩放后能覆盖目标尺寸的最小缩放比
     let scale = (target_w as f64 / src_w as f64).max(target_h as f64 / src_h as f64);
@@ -132,16 +204,22 @@ pub fn generate_thumbnail(
     let top = (resized.height().saturating_sub(target_h)) / 2;
     let cropped = resized.crop_imm(left, top, target_w, target_h);
 
-    // 先写临时文件再原子替换
-    let tmp_path = format!("{}.tmp", thumb_path.to_string_lossy());
+    // 先写唯一后缀临时文件再原子替换，失败清理残余 .tmp.*
+    let tmp_path = format!("{thumb_key}.tmp.{}", uuid::Uuid::new_v4());
     let mut buf = Cursor::new(Vec::new());
-    cropped
-        .write_to(&mut buf, ImageFormat::Jpeg)
-        .ok()?;
-    fs::write(&tmp_path, buf.into_inner()).ok()?;
-    fs::rename(&tmp_path, &thumb_path).ok()?;
+    if cropped.write_to(&mut buf, ImageFormat::Jpeg).is_err() {
+        return None;
+    }
+    if fs::write(&tmp_path, buf.into_inner()).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return None;
+    }
+    if fs::rename(&tmp_path, &thumb_path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return None;
+    }
 
-    Some(thumb_path.to_string_lossy().to_string())
+    Some(thumb_key)
 }
 
 /// 清理指定源文件的所有缩略图缓存（含全部尺寸常量、含该源文件的所有 mtime 版本）
@@ -417,5 +495,15 @@ mod tests {
         ], 0);
         assert!(removed >= 2, "超限应删除活动缓存: removed={removed}");
         assert!(!PathBuf::from(&t1).exists() && !PathBuf::from(&t2).exists());
+    }
+
+    #[test]
+    fn thumb_cache_key_normalizes_separators_and_verbatim_prefix() {
+        let p1 = if cfg!(target_os = "windows") { r"\\?\C:\Manga\Book\01.png" } else { "/manga/Book/01.png" };
+        let p2 = if cfg!(target_os = "windows") { r"c:/manga/book/01.png" } else { "/manga/Book//01.png" };
+        assert_eq!(
+            thumb_prefix("/cache", p1, (180, 240)),
+            thumb_prefix("/cache", p2, (180, 240))
+        );
     }
 }

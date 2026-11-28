@@ -7,12 +7,15 @@ use tauri::Manager;
 mod commands;
 mod config;
 mod db;
+mod error;
 mod file_ops;
 mod library_manager;
 mod service;
 mod thumbnail;
 
-use commands::{cached_thumb_path, get_thumbnail_path, resolve_image_url};
+use commands::{
+    cached_thumb_path, get_thumbnail_path, is_path_within_storage_root, resolve_image_url,
+};
 use service::LibraryService;
 
 /// 缩略图生成并发上限。
@@ -26,6 +29,14 @@ struct Semaphore {
     cond: std::sync::Condvar,
 }
 
+struct SemaphorePermit<'a>(&'a Semaphore);
+
+impl Drop for SemaphorePermit<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
 impl Semaphore {
     fn new(permits: usize) -> Self {
         Self {
@@ -34,18 +45,19 @@ impl Semaphore {
         }
     }
 
-    /// 获取一个许可（无可用时阻塞排队）
-    fn acquire(&self) {
-        let mut n = self.count.lock().unwrap();
+    /// 获取一个 RAII 许可（无可用时阻塞排队，Drop 时自动归还，防 panic 永久死锁）
+    fn acquire(&self) -> SemaphorePermit<'_> {
+        let mut n = self.count.lock().unwrap_or_else(|p| p.into_inner());
         while *n == 0 {
-            n = self.cond.wait(n).unwrap();
+            n = self.cond.wait(n).unwrap_or_else(|p| p.into_inner());
         }
         *n -= 1;
+        SemaphorePermit(self)
     }
 
     /// 归还一个许可
     fn release(&self) {
-        let mut n = self.count.lock().unwrap();
+        let mut n = self.count.lock().unwrap_or_else(|p| p.into_inner());
         *n += 1;
         self.cond.notify_one();
     }
@@ -55,6 +67,49 @@ static THUMB_SEMAPHORE: std::sync::OnceLock<Semaphore> = std::sync::OnceLock::ne
 
 fn thumb_semaphore() -> &'static Semaphore {
     THUMB_SEMAPHORE.get_or_init(|| Semaphore::new(THUMB_CONCURRENCY))
+}
+
+/// 自定义协议有界工作线程池：避免数百张封面/页图并发加载时无上限 spawn 系统线程
+const PROTOCOL_WORKERS: usize = 8;
+/// 协议单文件响应大小上限（128 MB），避免超大原图并发读入内存引发 OOM
+const MAX_SERVE_IMAGE_BYTES: u64 = 128 * 1024 * 1024;
+
+type ProtocolJob = Box<dyn FnOnce() + Send + 'static>;
+
+struct ProtocolPool {
+    tx: std::sync::mpsc::Sender<ProtocolJob>,
+}
+
+impl ProtocolPool {
+    fn new(workers: usize) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel::<ProtocolJob>();
+        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+        for idx in 0..workers {
+            let rx = std::sync::Arc::clone(&rx);
+            let _ = std::thread::Builder::new()
+                .name(format!("mangashelf-proto-{idx}"))
+                .spawn(move || loop {
+                    let job = {
+                        let guard = rx.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.recv()
+                    };
+                    match job {
+                        Ok(job) => job(),
+                        Err(_) => break,
+                    }
+                });
+        }
+        Self { tx }
+    }
+
+    fn spawn(&self, job: impl FnOnce() + Send + 'static) {
+        let _ = self.tx.send(Box::new(job));
+    }
+}
+
+fn protocol_pool() -> &'static ProtocolPool {
+    static POOL: std::sync::OnceLock<ProtocolPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| ProtocolPool::new(PROTOCOL_WORKERS))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -85,30 +140,59 @@ pub fn run() {
             let url = request.uri().to_string();
             log::info!("mangashelf URI request: {}", url);
 
-            // 同步版协议 handler 在 WebView2 上于主线程执行，而缩略图生成
-            // （解码原图 + Lanczos3 缩放）是重活，会堵死 UI 事件循环导致窗口无响应；
-            // 必须用异步版并把处理放到后台线程，完成后经 responder 回给 WebView
+            // 异步协议交由有界工作线程池处理，既不堵塞 WebView2 UI 线程，也防止线程暴涨
             let app = ctx.app_handle().clone();
-            std::thread::spawn(move || {
+            protocol_pool().spawn(move || {
                 let svc = app.state::<LibraryService>();
+                let Some(_read_guard) = svc.try_begin_protocol_read() else {
+                    let resp = tauri::http::Response::builder()
+                        .status(503)
+                        .body(std::borrow::Cow::Borrowed("Library migration in progress".as_bytes()))
+                        .unwrap();
+                    responder.respond(resp);
+                    return;
+                };
                 let response = match resolve_image_url(&svc, &url) {
                     Ok((path, thumb_size)) => {
-                        if let Some(size) = thumb_size {
-                            // 需要缩略图：先无锁探测缓存，命中则直接读文件（轻，
-                            // 不占许可）；未命中则排队生成（重活，受并发上限约束）
-                            let sem = thumb_semaphore();
-                            let kind = format!("{}_{}", size.0, size.1);
-                            if let Some(cached) =
-                                cached_thumb_path(&svc, &path, &kind)
-                            {
-                                read_file_response(&cached)
+                        if !is_path_within_storage_root(&svc, &path) {
+                            log::warn!("拒绝读取图库目录之外的路径: {path} | {url}");
+                            tauri::http::Response::builder()
+                                .status(403)
+                                .body(std::borrow::Cow::Borrowed("Forbidden".as_bytes()))
+                                .unwrap()
+                        } else if let Some(size) = thumb_size {
+                            if !config::is_supported_image(&path) {
+                                log::warn!("拒绝将非图片文件作为缩略图源直出: {path}");
+                                tauri::http::Response::builder()
+                                    .status(415)
+                                    .body(std::borrow::Cow::Borrowed(
+                                        "Unsupported Media Type".as_bytes(),
+                                    ))
+                                    .unwrap()
                             } else {
-                                sem.acquire();
-                                let resp = get_thumbnail_path(&svc, &path, &kind)
-                                    .map(|p| read_file_response(&p))
-                                    .unwrap_or_else(|_| read_file_response(&path));
-                                sem.release();
-                                resp
+                                // 需要缩略图：先无锁探测缓存，命中则直接读文件（轻，
+                                // 不占许可）；未命中则排队生成（重活，受并发上限约束）
+                                let sem = thumb_semaphore();
+                                let kind = format!("{}_{}", size.0, size.1);
+                                if let Some(cached) = cached_thumb_path(&svc, &path, &kind) {
+                                    read_file_response(&cached)
+                                } else {
+                                    let _permit = sem.acquire();
+                                    get_thumbnail_path(&svc, &path, &kind)
+                                        .map(|p| read_file_response(&p))
+                                        .unwrap_or_else(|_| read_file_response(&path))
+                                }
+                            }
+                        } else if !config::is_supported_image(&path) {
+                            // 原图或 .thumb 直出时也必须确保是受支持图片（或经魔数验证）
+                            match file_ops::sniff_image_file(std::path::Path::new(&path)) {
+                                Ok(Some(_)) => read_file_response(&path),
+                                _ => tauri::http::Response::builder()
+                                    .status(415)
+                                    .body(std::borrow::Cow::Borrowed(
+                                        "Unsupported Media Type".as_bytes(),
+                                    ))
+                                    .unwrap(),
                             }
                         } else {
                             read_file_response(&path)
@@ -133,6 +217,7 @@ pub fn run() {
             commands::get_object_detail,
             commands::get_tag_values,
             commands::update_object,
+            commands::set_cover_from_file,
             commands::set_last_read,
             commands::get_series,
             commands::list_bookmarks,
@@ -151,35 +236,42 @@ pub fn run() {
             commands::get_series_volumes,
             commands::open_in_explorer,
         ])
-        // 关闭拦截：删除进行中时阻止直接退出，确认后才放行（防文件删到一半被杀进程）
+        // 关闭拦截：迁移/删除/导入/修复进行中时阻止直接退出，确认后才放行
         .on_window_event({
             use std::sync::atomic::{AtomicBool, Ordering};
             let exiting = std::sync::Arc::new(AtomicBool::new(false));
+            let dialog_open = std::sync::Arc::new(AtomicBool::new(false));
             move |window, event| {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    // 删除与迁移都要挡退出：迁移在移动目录的中途被打断，会把库留在
-                    // "文件已到新根、DB 仍指旧根"的分裂状态（.bak 只能恢复 DB）
-                    let migrating = window
+                    let blocker = window
                         .app_handle()
                         .try_state::<LibraryService>()
-                        .map(|s| s.migrating.load(Ordering::SeqCst))
-                        .unwrap_or(false);
-                    // 已确认退出（或无任务在跑）：放行
-                    if exiting.load(Ordering::SeqCst)
-                        || (commands::deletions_in_progress() == 0 && !migrating)
-                    {
+                        .and_then(|s| s.active_close_blocker());
+                    // 已确认退出（或无后台写任务在跑）：放行
+                    if exiting.load(Ordering::SeqCst) || blocker.is_none() {
                         return;
                     }
                     api.prevent_close();
-                    let message = if migrating {
-                        "正在迁移图库，确定退出吗？\n中途退出可能让图库目录与数据库记录不一致。"
-                    } else {
-                        "正在删除，确定退出吗？"
-                    };
+                    // 避免连续点击关闭按钮叠弹多个原生模态框
+                    if dialog_open
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let message = blocker.unwrap();
                     let win = window.clone();
                     let exiting = exiting.clone();
+                    let dialog_open = dialog_open.clone();
                     // 原生模态框会阻塞，放独立线程跑，避免卡死主线程事件循环
                     std::thread::spawn(move || {
+                        struct ResetFlag(std::sync::Arc<AtomicBool>);
+                        impl Drop for ResetFlag {
+                            fn drop(&mut self) {
+                                self.0.store(false, Ordering::SeqCst);
+                            }
+                        }
+                        let _reset = ResetFlag(dialog_open);
                         use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
                         let confirmed = win
                             .app_handle()
@@ -233,12 +325,29 @@ fn show_startup_error(app: &tauri::AppHandle, db_path: &str, err: &str) {
 }
 
 fn read_file_response(path: &str) -> tauri::http::Response<std::borrow::Cow<'static, [u8]>> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.len() > MAX_SERVE_IMAGE_BYTES => {
+            log::warn!("拒绝读取超大文件（{} 字节）: {path}", meta.len());
+            return tauri::http::Response::builder()
+                .status(413)
+                .body(std::borrow::Cow::Borrowed("Payload Too Large".as_bytes()))
+                .unwrap();
+        }
+        Err(_) => {
+            return tauri::http::Response::builder()
+                .status(404)
+                .body(std::borrow::Cow::Borrowed("File not found".as_bytes()))
+                .unwrap();
+        }
+        Ok(_) => {}
+    }
     match std::fs::read(path) {
         Ok(data) => {
             let mime = guess_mime(path);
             tauri::http::Response::builder()
                 .status(200)
                 .header("Content-Type", mime)
+                .header("X-Content-Type-Options", "nosniff")
                 .header("Cache-Control", "max-age=3600")
                 .body(std::borrow::Cow::Owned(data))
                 .unwrap()

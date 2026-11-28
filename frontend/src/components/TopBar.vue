@@ -82,7 +82,7 @@ const suggestions = computed(() => {
     if (v && v.toLowerCase().includes(q)) out.push({ key: `s-${v}`, type: '系列', value: v })
   }
   // 对象名也参与匹配：占位符承诺"搜索对象名或标签"，只给标签建议会让人以为功能没生效
-  for (const o of store.objects || []) {
+  for (const o of store.catalog || []) {
     const v = o.name
     if (v && v.toLowerCase().includes(q)) out.push({ key: `o-${o.id}`, type: '对象', value: v })
   }

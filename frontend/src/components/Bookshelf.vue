@@ -1,5 +1,5 @@
 <template>
-  <main class="shelf" @scroll="onShelfScroll">
+  <main ref="shelfEl" class="shelf" @scroll="onShelfScroll">
     <div class="toolbar">
       <div class="result-hint">
         共 {{ shown.length }} 个对象{{ store.r18 ? '' : '（R-18 已隐藏）' }}{{ store.keyword ? ` · 搜索「${store.keyword}」` : '' }}
@@ -34,36 +34,57 @@
       </div>
     </div>
 
-    <!-- 平铺视图 -->
-    <div v-if="!store.grouped" ref="gridEl" class="shelf-grid" :class="[phase, `density-${store.density}`]">
-      <ObjectCard v-for="(o, i) in visible" :key="o.id" :obj="o"
-        :anim-delay="phase ? Math.min(i * (phase === 'leaving' ? 12 : 26), 420) : 0"
-        :revealed="revealedSet.has(o.id)"
-        :select-mode="selectMode" :selected="selected.has(o.id)"
-        @open="openDir" @read="openReader" @edit="editObj" @cover="changeCover" @del="delObj"
-        @rate="rateObj" @toggle-select="toggleSelect" @reveal="revealObj" />
+    <div v-if="loadError" class="empty">
+      <n-result status="error" title="书架加载失败" :description="loadError">
+        <template #footer>
+          <n-button type="primary" @click="retryLoad">重试</n-button>
+        </template>
+      </n-result>
     </div>
 
-    <!-- 系列分组视图 -->
     <template v-else>
-      <section v-for="g in groups" :key="g.key" class="series-group">
-        <div class="group-header" @click="toggleCollapse(g.key)">
-          <IconChevronRight class="chev" :class="{ open: !collapsed.has(g.key) }" :size="14" />
-          <span class="g-name">{{ g.name }}</span>
-          <span class="g-count">共 {{ g.total }} 卷</span>
-        </div>
-        <div v-show="!collapsed.has(g.key)" class="shelf-grid" :class="[phase, `density-${store.density}`]">
-          <ObjectCard v-for="(o, i) in g.members" :key="o.id" :obj="o"
-            :anim-delay="phase ? Math.min(i * (phase === 'leaving' ? 12 : 26), 420) : 0"
-            :revealed="revealedSet.has(o.id)"
-            :select-mode="selectMode" :selected="selected.has(o.id)"
-            @open="openDir" @read="openReader" @edit="editObj" @cover="changeCover" @del="delObj"
-            @rate="rateObj" @toggle-select="toggleSelect" @reveal="revealObj" />
-        </div>
-      </section>
+      <!-- 平铺视图 -->
+      <div v-if="!store.grouped" ref="gridEl" class="shelf-grid" :class="[phase, `density-${store.density}`]">
+        <ObjectCard v-for="(o, i) in visible" :key="o.id" :obj="o"
+          :anim-delay="phase ? Math.min(i * (phase === 'leaving' ? 12 : 26), 420) : 0"
+          :revealed="revealedSet.has(o.id)"
+          :select-mode="selectMode" :selected="selected.has(o.id)"
+          @open="openDir" @read="openReader" @edit="editObj" @cover="changeCover" @del="delObj"
+          @rate="rateObj" @toggle-select="toggleSelect" @reveal="revealObj" />
+      </div>
+
+      <!-- 系列分组视图 -->
+      <template v-else>
+        <section v-for="g in groups" :key="g.key" class="series-group">
+          <div class="group-header" @click="toggleCollapse(g.key)">
+            <IconChevronRight class="chev" :class="{ open: !collapsed.has(g.key) }" :size="14" />
+            <span class="g-name">{{ g.name }}</span>
+            <span class="g-count">共 {{ g.total }} 卷</span>
+          </div>
+          <div v-show="!collapsed.has(g.key)" class="shelf-grid" :class="[phase, `density-${store.density}`]">
+            <ObjectCard v-for="(o, i) in g.members" :key="o.id" :obj="o"
+              :anim-delay="phase ? Math.min(i * (phase === 'leaving' ? 12 : 26), 420) : 0"
+              :revealed="revealedSet.has(o.id)"
+              :select-mode="selectMode" :selected="selected.has(o.id)"
+              @open="openDir" @read="openReader" @edit="editObj" @cover="changeCover" @del="delObj"
+              @rate="rateObj" @toggle-select="toggleSelect" @reveal="revealObj" />
+          </div>
+        </section>
+      </template>
+
+      <div v-if="loading && !shown.length" class="empty-loading">
+        <n-spin size="medium" />
+      </div>
+      <n-empty v-else-if="!shown.length && !phase && hasActiveFilter" class="empty" size="large"
+               description="没有匹配当前筛选或搜索的作品">
+        <template #extra>
+          <n-button size="small" @click="clearFilters">清除筛选与搜索</n-button>
+        </template>
+      </n-empty>
+      <n-empty v-else-if="!shown.length && !phase" class="empty" size="large"
+               description="书架空空如也，点击右上角「导入」添加图片吧" />
+      <div ref="sentinelEl" class="load-more-sentinel" aria-hidden="true" />
     </template>
-    <n-empty v-if="!shown.length && !phase" class="empty" size="large"
-             description="书架空空如也，点击右上角「导入」添加图片吧" />
 
     <EditDialog v-model:show="editShow" :obj="editTarget" @saved="silentReload" />
 
@@ -78,12 +99,13 @@
     </div>
 
     <!-- 批量打标签对话框 -->
-    <n-modal v-model:show="batchShow" preset="card" title="批量添加标签" style="width: 520px;">
+    <n-modal v-model:show="batchShow" preset="card" title="批量添加标签" style="width: 520px;"
+             :mask-closable="!batchBusy" :closable="!batchBusy" :close-on-esc="!batchBusy">
       <p class="batch-hint">为选中的 {{ selected.size }} 个对象追加标签（保留已有标签，重复值自动去重）。</p>
-      <TagFields v-model:tags="batchTags" />
+      <TagFields v-model:tags="batchTags" r18-mode="tri" />
       <template #footer>
         <div class="footer">
-          <n-button @click="batchShow = false">取消</n-button>
+          <n-button :disabled="batchBusy" @click="batchShow = false">取消</n-button>
           <n-button type="primary" :loading="batchBusy" @click="runBatchTag">
             {{ batchProgress || '应用到选中对象' }}
           </n-button>
@@ -94,21 +116,34 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, onMounted, onUnmounted, h } from 'vue'
-import { useMessage, useDialog, NCheckbox, NSelect, NButton, NButtonGroup, NModal, NEmpty } from 'naive-ui'
+import { ref, computed, watch, nextTick, onMounted, onUnmounted, h } from 'vue'
+import { useMessage, useDialog, NCheckbox, NSelect, NButton, NButtonGroup, NModal, NEmpty, NResult, NSpin } from 'naive-ui'
 import { api, dialog as fileDialog } from '../api'
-import { store, refreshTagValues, loadSeries, setSort, setDensity, setGrouped } from '../store'
+import { store, loadLibraryMeta, nextNavGen, isCurrentNavGen, setSort, setDensity, setGrouped } from '../store'
 import { CATS } from '../constants'
 import { readProgressPct } from '../utils'
 import { IconArrowUp, IconArrowDown, IconCheckSquare, IconX, IconGrid, IconList, IconChevronRight } from './icons'
 import ObjectCard from './ObjectCard.vue'
 import EditDialog from './EditDialog.vue'
 import TagFields from './TagFields.vue'
+import { useGridReflow } from '../composables/useGridReflow'
 
 const message = useMessage()
 const dialog = useDialog()
 
 const shown = ref([])
+const shelfEl = ref(null)
+const sentinelEl = ref(null)
+const loading = ref(true)
+const loadError = ref('')
+const hasActiveFilter = computed(() => Boolean(
+  (store.keyword || '').trim() ||
+  Object.values(store.filters || {}).some(v => Array.isArray(v) && v.length),
+))
+function clearFilters() {
+  store.keyword = ''
+  store.filters = {}
+}
 
 // ── 渐进渲染：大库不全量挂载 DOM ──
 // 首屏只渲染 INITIAL 张，滚动接近底部再按 BATCH 追加；DOM 数量随滚动增长
@@ -119,10 +154,30 @@ const RENDER_BATCH = 100
 const renderCount = ref(RENDER_INITIAL)
 const visible = computed(() => shown.value.slice(0, renderCount.value))
 
-// 结果集变化（筛选/搜索/排序/刷新）时重置已渲染量
-watch(shown, () => { renderCount.value = RENDER_INITIAL })
+function fillViewportIfNeeded() {
+  nextTick(() => {
+    const el = shelfEl.value
+    if (!el || renderCount.value >= shown.value.length) return
+    if (el.scrollTop + el.clientHeight >= el.scrollHeight - 600) {
+      renderCount.value += RENDER_BATCH
+    }
+  })
+}
+
+// 结果集变化（筛选/搜索/排序/刷新）时重置已渲染量；仅 R-18 显隐切换时保留当前滚动预算
+watch(shown, () => {
+  if (preserveRenderCount) {
+    preserveRenderCount = false
+  } else {
+    renderCount.value = RENDER_INITIAL
+  }
+  fillViewportIfNeeded()
+})
 // 分组视图滚动会推高 renderCount，切回平铺时重置以恢复渐进渲染
-watch(() => store.grouped, () => { renderCount.value = RENDER_INITIAL })
+watch(() => store.grouped, () => {
+  renderCount.value = RENDER_INITIAL
+  fillViewportIfNeeded()
+})
 
 function onShelfScroll(e) {
   if (renderCount.value >= shown.value.length) return
@@ -135,6 +190,28 @@ function onShelfScroll(e) {
 // 超过此数量跳过整批右出左入过渡（几百张卡片的级联动画本身即卡顿源）
 const ANIM_MAX = 300
 const phase = ref('')            // '' | 'leaving' | 'entering'
+let preserveRenderCount = false
+let reflowOnNextShown = false
+const { sync: syncGridLayout, syncNow: syncGridLayoutNow, animateReflow } = useGridReflow(
+  shelfEl,
+  '.obj-card, .group-header',
+  { isPaused: () => Boolean(phase.value) },
+)
+watch([shown, () => store.grouped, phase], () => {
+  if (phase.value) return
+  if (reflowOnNextShown) {
+    reflowOnNextShown = false
+    animateReflow({ enterNew: true })
+  } else {
+    syncGridLayout()
+  }
+})
+watch(renderCount, () => {
+  if (!phase.value) syncGridLayout({ preserveActive: true })
+})
+watch(() => store.density, () => {
+  if (!phase.value) animateReflow()
+})
 // 过渡动画定时器统一登记，卸载时清理（防止回调在组件销毁后仍写 phase）
 const animTimers = new Set()
 function later(fn, ms) {
@@ -185,6 +262,8 @@ function toggleCollapse(key) {
   if (next.has(key)) next.delete(key)
   else next.add(key)
   collapsed.value = next
+  fillViewportIfNeeded()
+  animateReflow()
 }
 function sortInGroup(members) {
   const fn = SORTERS[store.sort.key] || SORTERS.created_at
@@ -198,7 +277,7 @@ function sortInGroup(members) {
     return store.sort.desc ? -c : c
   })
 }
-const groups = computed(() => {
+const groupedAll = computed(() => {
   const map = new Map()       // seriesName -> members[]
   const ungrouped = []
   for (const o of shown.value) {
@@ -217,16 +296,24 @@ const groups = computed(() => {
   if (ungrouped.length) {
     full.push({ key: NONE_KEY, name: '未分组', members: sortInGroup(ungrouped) })
   }
-  // 与平铺视图同源的渐进渲染预算：按组顺序分配 renderCount，折叠组不占预算。
-  // total 保留全量计数（头部「共 N 卷」），members 仅截断后的渲染列表。
+  return full
+})
+const groups = computed(() => {
+  // 与平铺视图同源的渐进渲染预算：按组顺序分配 renderCount，折叠组不占预算；
+  // 未折叠但预算耗尽的后续空组直接跳过，避免渲染成百上千个空头部。
   let budget = renderCount.value
-  return full.map(g => {
-    const take = collapsed.value.has(g.key)
-      ? 0
-      : Math.min(g.members.length, Math.max(0, budget))
+  const out = []
+  for (const g of groupedAll.value) {
+    if (collapsed.value.has(g.key)) {
+      out.push({ key: g.key, name: g.name, total: g.members.length, members: [] })
+      continue
+    }
+    const take = Math.min(g.members.length, Math.max(0, budget))
+    if (take === 0) break
     budget -= take
-    return { key: g.key, name: g.name, total: g.members.length, members: g.members.slice(0, take) }
-  })
+    out.push({ key: g.key, name: g.name, total: g.members.length, members: g.members.slice(0, take) })
+  }
+  return out
 })
 
 // 多选
@@ -240,20 +327,43 @@ const batchProgress = ref('')
 const OUT_MS = 200
 let seq = 0
 
-async function fetchObjects() {
-  const list = await api.objects(store.keyword, store.r18, store.filters)
-  store.objects = list          // 回写全局，供「追加导入」下拉等处消费
-  return list
+function fetchObjects() {
+  return api.objects(store.keyword, store.r18, store.filters)
 }
 
-// 筛选/搜索/R18 变化：整批卡片向右滑出 → 新结果从左滑入
-watch(() => [store.filters, store.keyword, store.r18], async () => {
+// 筛选/搜索变化：整批卡片向右滑出 → 新结果从左滑入；仅 R-18 显隐切换走原地 FLIP 平滑重排
+watch(() => [store.filters, store.keyword, store.r18], async ([newFilters, newKw, newR18], [oldFilters, oldKw, oldR18]) => {
+  const r18Only = newR18 !== oldR18 && newFilters === oldFilters && newKw === oldKw
   const my = ++seq
-  const next = await fetchObjects().catch(() => [])
+  loading.value = true
+  loadError.value = ''
+  let next
+  try {
+    next = await fetchObjects()
+  } catch (e) {
+    if (my !== seq) return
+    loading.value = false
+    loadError.value = e?.message || String(e)
+    return
+  }
   if (my !== seq) return
+  loading.value = false
+  store.objects = next          // 通过代际守卫后再回写全局状态
   exitSelect()
 
   const sorted = applySort(next)
+  if (r18Only) {
+    if (phase.value) {
+      phase.value = ''
+      await nextTick()
+      if (my !== seq) return
+      syncGridLayoutNow()
+    }
+    preserveRenderCount = true
+    reflowOnNextShown = true
+    shown.value = sorted
+    return
+  }
   if (sorted.length > ANIM_MAX) {      // 大结果集跳过整批过渡动画
     shown.value = sorted
     phase.value = ''
@@ -267,7 +377,7 @@ watch(() => [store.filters, store.keyword, store.r18], async () => {
   }
 
   phase.value = 'leaving'
-  const wait = OUT_MS + shown.value.length * 12
+  const wait = OUT_MS + Math.min(Math.min(shown.value.length, renderCount.value) * 12, 420)
   later(() => {
     if (my !== seq) return
     shown.value = sorted
@@ -285,9 +395,24 @@ watch(() => [store.sort.key, store.sort.desc], () => {
 async function silentReload() {
   const my = ++seq
   phase.value = ''
-  shown.value = applySort(await fetchObjects().catch(() => []))
-  refreshTagValues()
-  loadSeries()
+  loading.value = true
+  loadError.value = ''
+  try {
+    const list = await fetchObjects()
+    if (my !== seq) return
+    store.objects = list
+    shown.value = applySort(list)
+    loadLibraryMeta()
+  } catch (e) {
+    if (my !== seq) return
+    loadError.value = e?.message || String(e)
+  } finally {
+    if (my === seq) loading.value = false
+  }
+}
+
+function retryLoad() {
+  silentReload()
 }
 
 // 导入完成等外部数据变更（App 层转发 reloadTick）
@@ -295,12 +420,22 @@ watch(() => store.reloadTick, () => { silentReload() })
 
 onMounted(async () => {
   const my = ++seq
-  const list = await fetchObjects().catch(() => [])
-  if (my !== seq) return                      // 启动请求期间筛选已变化，丢弃旧结果
-  shown.value = applySort(list)
-  if (shown.value.length > ANIM_MAX) return   // 大库首屏不做入场动画
-  phase.value = 'entering'
-  later(() => { if (my === seq) phase.value = '' }, 900)
+  loading.value = true
+  loadError.value = ''
+  try {
+    const list = await fetchObjects()
+    if (my !== seq) return                      // 启动请求期间筛选已变化，丢弃旧结果
+    loading.value = false
+    store.objects = list
+    shown.value = applySort(list)
+    if (shown.value.length > ANIM_MAX) return   // 大库首屏不做入场动画
+    phase.value = 'entering'
+    later(() => { if (my === seq) phase.value = '' }, 900)
+  } catch (e) {
+    if (my !== seq) return
+    loading.value = false
+    loadError.value = e?.message || String(e)
+  }
 })
 
 // ── 多选 ──
@@ -331,6 +466,12 @@ function openBatchTag() {
 async function runBatchTag() {
   const objs = shown.value.filter(o => selected.value.has(o.id))
   if (!objs.length) return
+  const hasAnyTag = CATS.some(cat => (batchTags.value[cat] || []).length > 0)
+  const hasR18 = typeof batchTags.value.r18 === 'boolean'
+  if (!hasAnyTag && !hasR18) {
+    message.warning('请至少填写一个标签或选择 R-18 状态')
+    return
+  }
   batchBusy.value = true
   try {
     let done = 0
@@ -342,16 +483,16 @@ async function runBatchTag() {
         const cur = Array.isArray(tags[cat]) ? tags[cat] : []
         tags[cat] = [...new Set([...cur, ...add])]
       }
+      if (hasR18) tags.r18 = batchTags.value.r18
       await api.updateObject(o.id, { tags })
       o.tags = tags           // 本地同步，卡片标签即时更新
       done++
       batchProgress.value = `${done} / ${objs.length}`
     }
-    message.success(`已为 ${done} 个对象添加标签`)
+    message.success(`已为 ${done} 个对象更新标签`)
     batchShow.value = false
     exitSelect()
-    refreshTagValues()
-    loadSeries()
+    loadLibraryMeta()
   } catch (e) {
     message.error(e.message)
   } finally {
@@ -408,33 +549,55 @@ async function runBatchDelete(deleteFiles) {
 function onKey(e) {
   if (e.key === 'Escape' && selectMode.value && !batchShow.value) exitSelect()
 }
-onMounted(() => window.addEventListener('keydown', onKey))
+let shelfObserver = null
+onMounted(() => {
+  window.addEventListener('keydown', onKey)
+  if (typeof IntersectionObserver !== 'undefined' && sentinelEl.value) {
+    shelfObserver = new IntersectionObserver(entries => {
+      if (entries.some(e => e.isIntersecting) && renderCount.value < shown.value.length) {
+        renderCount.value += RENDER_BATCH
+      }
+    }, { root: shelfEl.value, rootMargin: '600px' })
+    shelfObserver.observe(sentinelEl.value)
+  }
+})
 onUnmounted(() => {
   window.removeEventListener('keydown', onKey)
+  shelfObserver?.disconnect()
+  shelfObserver = null
   for (const t of animTimers) clearTimeout(t)
   animTimers.clear()
 })
 
 // ── 卡片操作 ──
 async function openDir(obj) {
-  const detail = await api.object(obj.id)
-  store.directory = { obj: detail }
-  store.view = { name: 'directory' }
+  const g = nextNavGen()
+  try {
+    const detail = await api.object(obj.id)
+    if (!isCurrentNavGen(g)) return
+    store.directory = { obj: detail }
+    store.view = { name: 'directory' }
+  } catch (e) {
+    if (isCurrentNavGen(g)) message.error(e.message || String(e))
+  }
 }
 
 // 卡片「继续阅读」：取详情后直达阅读器，恢复上次进度（省去进详情页一跳）
 async function openReader(obj) {
+  const g = nextNavGen()
   try {
     const detail = await api.object(obj.id)
+    if (!isCurrentNavGen(g)) return
     if (!detail.images?.length) {
       message.warning('该对象没有内容')
       return
     }
-    const idx = Math.min(obj.last_read_idx || 0, detail.images.length - 1)
+    const lastIdx = detail.last_read_idx ?? obj.last_read_idx ?? 0
+    const idx = Math.min(Math.max(0, lastIdx), detail.images.length - 1)
     store.reader = { obj: detail, images: detail.images, index: idx, from: 'shelf' }
     store.view = { name: 'reader' }
   } catch (e) {
-    message.error(e.message || String(e))
+    if (isCurrentNavGen(g)) message.error(e.message || String(e))
   }
 }
 
@@ -449,12 +612,10 @@ function revealObj(obj) {
 }
 
 async function changeCover(obj) {
-  // pickFiles 恒返回数组（[] 或 [path]），cover_image 后端为 String，必须取首元素
-  const paths = await fileDialog.pickFiles('选择封面图片')
-  if (!paths.length) return
-  const path = paths[0]
+  const path = await fileDialog.pickFile('选择封面图片', store.supportedExtensions)
+  if (!path) return
   try {
-    await api.updateObject(obj.id, { cover_image: path })
+    await api.setCoverFromFile(obj.id, path)
     message.success('封面已更新')
     silentReload()
   } catch (e) { message.error(e.message) }
@@ -508,6 +669,8 @@ async function doDelete(obj, deleteFiles) {
 .sort-select { width: 108px; }
 
 .empty { margin-top: 80px; }
+.empty-loading { margin-top: 96px; display: flex; justify-content: center; }
+.load-more-sentinel { height: 1px; pointer-events: none; }
 
 /* 多选操作条：瑞士扁平——实底 + 强对比 hairline，直角无阴影 */
 .select-bar {
