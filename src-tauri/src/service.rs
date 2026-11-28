@@ -953,8 +953,8 @@ impl LibraryService {
 
     // ── 系列 ───────────────────────────────────────────────────────────────
 
-    pub fn list_series(&self) -> Result<Vec<SeriesRow>, String> {
-        let mut rows = self.lock_db().list_series()?;
+    pub fn list_series(&self, include_r18: bool) -> Result<Vec<SeriesRow>, String> {
+        let mut rows = self.lock_db().list_series(include_r18)?;
         let root = self.cached_storage_root();
         for r in &mut rows {
             if let Some(cov) = &r.first_cover {
@@ -2228,7 +2228,7 @@ mod tests {
         svc.set_series_for_object(&oid3, Some("系列A"), None).unwrap();
 
         // 同名系列幂等：三个对象共用一个系列，不重复创建
-        let series = svc.list_series().unwrap();
+        let series = svc.list_series(true).unwrap();
         assert_eq!(series.len(), 1, "同名系列不应重复创建");
         assert_eq!(series[0].name, "系列A");
         assert_eq!(series[0].count, 3);
@@ -2261,7 +2261,7 @@ mod tests {
         let obj = svc.get_object(&oid).unwrap().unwrap();
         assert_eq!(obj.series_name.as_deref(), Some("系列X"), "系列应保持不变");
         assert_eq!(obj.volume, Some(2), "卷号应更新");
-        assert_eq!(svc.list_series().unwrap().len(), 1, "不应产生重复系列");
+        assert_eq!(svc.list_series(true).unwrap().len(), 1, "不应产生重复系列");
 
         // 空串视为清除系列，同时清除孤儿卷号
         svc.set_series_for_object(&oid, Some(""), Some(3)).unwrap();
@@ -2394,7 +2394,46 @@ mod tests {
     }
 
     fn store_series_names(svc: &LibraryService) -> Vec<String> {
-        svc.list_series().unwrap().into_iter().map(|s| s.name).collect()
+        svc.list_series(true).unwrap().into_iter().map(|s| s.name).collect()
+    }
+
+    #[test]
+    fn list_series_hides_r18_only_series_and_r18_volumes_by_default() {
+        let (svc, d, oid_r18_only) = seeded("lsr18a", "纯R18卷1", tags(vec![("r18", TagValue::Bool(true))]));
+        let src = d.join("src");
+        let root = d.join("storage");
+        let oid_mix_r18 = uuid::Uuid::new_v4().to_string();
+        let oid_mix_ok = uuid::Uuid::new_v4().to_string();
+        svc.import_directory(&oid_mix_r18, "混合卷1_R18", &tags(vec![("r18", TagValue::Bool(true))]),
+            src.to_str().unwrap(), root.to_str().unwrap(), true, None, None).unwrap();
+        svc.import_directory(&oid_mix_ok, "混合卷2_普通", &tags(vec![]),
+            src.to_str().unwrap(), root.to_str().unwrap(), true, None, None).unwrap();
+
+        svc.set_series_for_object(&oid_r18_only, Some("仅R18系列"), Some(1)).unwrap();
+        svc.set_series_for_object(&oid_mix_r18, Some("混合系列"), Some(1)).unwrap();
+        svc.set_series_for_object(&oid_mix_ok, Some("混合系列"), Some(2)).unwrap();
+
+        let obj_mix_ok = svc.get_object(&oid_mix_ok).unwrap().unwrap();
+        let obj_mix_r18 = svc.get_object(&oid_mix_r18).unwrap().unwrap();
+
+        let hidden = svc.list_series(false).unwrap();
+        assert_eq!(hidden.len(), 1, "关闭 R-18 时应隐藏纯 R-18 系列");
+        assert_eq!(hidden[0].name, "混合系列");
+        assert_eq!(hidden[0].count, 1, "关闭 R-18 时只统计非 R-18 分卷数");
+        assert_eq!(
+            hidden[0].first_cover.as_deref(),
+            obj_mix_ok.cover_image.as_deref(),
+            "关闭 R-18 时首封面应取首个非 R-18 分卷"
+        );
+
+        let all = svc.list_series(true).unwrap();
+        assert_eq!(all.len(), 2, "开启 R-18 时应返回全部系列");
+        let mix_all = all.iter().find(|s| s.name == "混合系列").unwrap();
+        assert_eq!(mix_all.count, 2);
+        assert_eq!(
+            mix_all.first_cover.as_deref(),
+            obj_mix_r18.cover_image.as_deref()
+        );
     }
 
     #[test]

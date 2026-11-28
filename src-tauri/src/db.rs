@@ -924,21 +924,39 @@ impl Database {
             .map_err(|e| format!("查回系列失败: {e}"))
     }
 
-    /// 列出全部系列，含成员数与首封面。
-    /// first_cover 取该系列内 volume 最小（NULLS LAST）对象的封面。
-    pub fn list_series(&self) -> Result<Vec<SeriesRow>, String> {
-        let mut stmt = self.conn
-            .prepare(
-                r#"SELECT s.id, s.name, COUNT(o.id) AS cnt,
-                          (SELECT o2.cover_image FROM objects o2
-                           WHERE o2.series_id = s.id
-                           ORDER BY o2.volume IS NULL, o2.volume ASC, o2.created_at DESC
-                           LIMIT 1) AS first_cover
-                   FROM series s
-                   LEFT JOIN objects o ON o.series_id = s.id
-                   GROUP BY s.id, s.name
-                   ORDER BY s.name"#,
-            )
+    /// 列出系列，含成员数与首封面。
+    /// `include_r18 = false` 时隐藏全部为 R-18 的系列，且仅统计/取非 R-18 分卷的数量与首封面；
+    /// `first_cover` 取符合条件且 `volume` 最小（NULLS LAST）对象的封面。
+    pub fn list_series(&self, include_r18: bool) -> Result<Vec<SeriesRow>, String> {
+        let sql = if include_r18 {
+            r#"SELECT s.id, s.name, COUNT(o.id) AS cnt,
+                      (SELECT o2.cover_image FROM objects o2
+                       WHERE o2.series_id = s.id
+                       ORDER BY o2.volume IS NULL, o2.volume ASC, o2.created_at DESC
+                       LIMIT 1) AS first_cover
+               FROM series s
+               LEFT JOIN objects o ON o.series_id = s.id
+               GROUP BY s.id, s.name
+               ORDER BY s.name"#
+        } else {
+            r#"SELECT s.id, s.name, COUNT(o.id) AS cnt,
+                      (SELECT o2.cover_image FROM objects o2
+                       WHERE o2.series_id = s.id
+                         AND NOT EXISTS (SELECT 1 FROM tags tr2
+                                         WHERE tr2.object_id = o2.id AND tr2.category = 'r18' AND tr2.value = 'true')
+                       ORDER BY o2.volume IS NULL, o2.volume ASC, o2.created_at DESC
+                       LIMIT 1) AS first_cover
+               FROM series s
+               JOIN objects o ON o.series_id = s.id
+               WHERE NOT EXISTS (SELECT 1 FROM tags tr
+                                 WHERE tr.object_id = o.id AND tr.category = 'r18' AND tr.value = 'true')
+               GROUP BY s.id, s.name
+               HAVING COUNT(o.id) > 0
+               ORDER BY s.name"#
+        };
+        let mut stmt = self
+            .conn
+            .prepare(sql)
             .map_err(|e| format!("查询系列失败: {e}"))?;
         let rows: Vec<SeriesRow> = stmt
             .query_map([], |row| {
@@ -1423,7 +1441,7 @@ mod tests {
         assert_eq!(obj2.series_id.as_deref(), Some(sid.as_str()));
         assert_eq!(obj2.series_name.as_deref(), Some("迁移系列"));
         assert_eq!(obj2.volume, Some(2));
-        let series = db.list_series().unwrap();
+        let series = db.list_series(true).unwrap();
         assert_eq!(series.len(), 1);
         assert_eq!(series[0].count, 1);
         assert_eq!(series[0].first_cover.as_deref(), Some("cover1.jpg"));
@@ -1517,7 +1535,7 @@ mod tests {
         }
         let db2 = Database::open(path.to_str().unwrap()).unwrap();
         assert_eq!(user_version(&db2.conn), LATEST_SCHEMA_VERSION, "重开不应再降级或重复迁移");
-        let series = db2.list_series().unwrap();
+        let series = db2.list_series(true).unwrap();
         assert_eq!(series.len(), 1);
         assert_eq!(series[0].name, "稳定系列");
         assert_eq!(series[0].count, 1);
@@ -1535,7 +1553,7 @@ mod tests {
         assert_eq!(db.get_or_create_series_by_name("系列甲").unwrap(), "s1");
         // 新名创建返回新 ID，系列列表两条
         db.get_or_create_series_by_name("系列乙").unwrap();
-        assert_eq!(db.list_series().unwrap().len(), 2);
+        assert_eq!(db.list_series(true).unwrap().len(), 2);
     }
 
     #[test]

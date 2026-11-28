@@ -78,9 +78,9 @@ const vols = ref([])
 // 与 DirectoryView 共享同一份书签状态，避免重复 IPC 请求与同步撕裂
 const bookmarks = computed(() => store.directoryBookmarks)
 
-// 代际守卫：换卷或切换 R-18 时旧请求可能晚到，直接回写会让新卷显示旧分卷列表
+// 代际守卫：换卷、切换 R-18 或外部数据刷新时旧请求可能晚到，直接回写会让新卷显示旧分卷列表
 let loadGen = 0
-watch([() => props.obj?.series_id, () => store.r18], load, { immediate: true })
+watch([() => props.obj?.series_id, () => store.r18, () => store.reloadTick], load, { immediate: true })
 
 async function load() {
   const my = ++loadGen

@@ -97,6 +97,8 @@ export async function boot() {
 
 let navGen = 0
 let bmLoadGen = 0
+let seriesLoadGen = 0
+let catalogLoadGen = 0
 
 export function nextNavGen() {
   return ++navGen
@@ -121,15 +123,35 @@ export async function loadLibraryMeta() {
 }
 
 export async function loadSeries() {
+  const gen = ++seriesLoadGen
+  const r18Snapshot = store.r18
   try {
-    const list = await api.series()
-    if (Array.isArray(list)) store.series = list
+    const list = await api.series(r18Snapshot)
+    if (gen !== seriesLoadGen) return
+    if (Array.isArray(list)) {
+      store.series = list
+      // 关闭 R-18 后若仍有已隐藏纯 R-18 系列停留在筛选条件中，同步剔除以免卡死在空结果状态
+      if (!r18Snapshot && Array.isArray(store.filters.series) && store.filters.series.length) {
+        const visibleNames = new Set(list.map(s => s.name).filter(Boolean))
+        const nextSeries = store.filters.series.filter(name => visibleNames.has(name))
+        if (nextSeries.length !== store.filters.series.length) {
+          if (nextSeries.length) {
+            store.filters = { ...store.filters, series: nextSeries }
+          } else {
+            const { series: _drop, ...rest } = store.filters
+            store.filters = rest
+          }
+        }
+      }
+    }
   } catch { /* 保留已有系列列表，避免瞬时失败清空建议 */ }
 }
 
 export async function refreshCatalog() {
+  const gen = ++catalogLoadGen
   try {
     const list = await api.objects('', store.r18, {})
+    if (gen !== catalogLoadGen) return
     if (Array.isArray(list)) store.catalog = list
   } catch { /* 保留已有全局目录，避免瞬时失败清空搜索建议 */ }
 }
@@ -186,6 +208,7 @@ export function setR18(v) {
   store.r18 = v
   api.setConfig(CFG.r18, v ? '1' : '0').catch(() => {})
   refreshCatalog()
+  loadSeries()
 }
 
 export function setSort(sort) {

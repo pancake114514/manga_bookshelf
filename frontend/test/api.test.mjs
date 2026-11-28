@@ -45,7 +45,7 @@ function check(desc, cond) {
   check('empty string -> fallback message', emptyErr.message === '未知错误')
 }
 
-// 5. seriesVolumes IPC 参数契约（默认关闭 R18 隔离，显式传 true 时放行）
+// 5. series / seriesVolumes / objects IPC 参数契约（Tauri v2 camelCase 参数名，默认关闭 R18 隔离）
 {
   const prevWin = globalThis.window
   const prevTauri = globalThis.__TAURI_INTERNALS__
@@ -62,17 +62,27 @@ function check(desc, cond) {
     await api.seriesVolumes('s1')
     await api.seriesVolumes('s1', true)
     await api.objects('测试', false, { author: ['A'], series: ['S1'] })
+    await api.series()
+    await api.series(true)
     check('seriesVolumes default calls get_series_volumes', calls[0]?.cmd === 'get_series_volumes')
-    check('seriesVolumes default passes sid and include_r18=false',
-      calls[0]?.args?.sid === 's1' && calls[0]?.args?.include_r18 === false)
-    check('seriesVolumes(true) passes sid and include_r18=true',
-      calls[1]?.args?.sid === 's1' && calls[1]?.args?.include_r18 === true)
+    check('seriesVolumes default passes sid and camelCase includeR18=false',
+      calls[0]?.args?.sid === 's1'
+      && calls[0]?.args?.includeR18 === false
+      && !('include_r18' in (calls[0]?.args || {})))
+    check('seriesVolumes(true) passes sid and camelCase includeR18=true',
+      calls[1]?.args?.sid === 's1'
+      && calls[1]?.args?.includeR18 === true
+      && !('include_r18' in (calls[1]?.args || {})))
     check('objects passes filters as structured object (no JSON.stringify)',
       calls[2]?.cmd === 'get_objects'
       && calls[2]?.args?.q === '测试'
       && calls[2]?.args?.includeR18 === false
       && typeof calls[2]?.args?.filters === 'object'
       && calls[2]?.args?.filters?.author?.[0] === 'A')
+    check('series default passes camelCase includeR18=false',
+      calls[3]?.cmd === 'get_series' && calls[3]?.args?.includeR18 === false)
+    check('series(true) passes camelCase includeR18=true',
+      calls[4]?.cmd === 'get_series' && calls[4]?.args?.includeR18 === true)
   } finally {
     if (prevTauri === undefined) delete globalThis.__TAURI_INTERNALS__
     else globalThis.__TAURI_INTERNALS__ = prevTauri

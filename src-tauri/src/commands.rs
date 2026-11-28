@@ -471,11 +471,19 @@ pub fn set_last_read(
 
 // ── 系列 ──────────────────────────────────────────────────────────────────────
 
+pub(crate) fn resolve_series(
+    svc: &LibraryService,
+    include_r18: Option<bool>,
+) -> Result<Vec<SeriesRow>, String> {
+    svc.list_series(include_r18.unwrap_or(false))
+}
+
 #[tauri::command(async)]
 pub fn get_series(
     svc: State<'_, LibraryService>,
+    include_r18: Option<bool>,
 ) -> Result<Vec<SeriesRow>, String> {
-    svc.list_series()
+    resolve_series(&svc, include_r18)
 }
 
 // ── 书签 ──────────────────────────────────────────────────────────────────────
@@ -1017,7 +1025,12 @@ mod tests {
         .unwrap();
         svc.set_series_for_object("vol-normal", Some("测试系列"), Some(1)).unwrap();
         svc.set_series_for_object("vol-r18", Some("测试系列"), Some(2)).unwrap();
-        let sid = svc.list_series().unwrap()[0].id.clone();
+        let series_hidden = resolve_series(&svc, None).unwrap();
+        assert_eq!(series_hidden.len(), 1);
+        assert_eq!(series_hidden[0].count, 1);
+        let series_shown = resolve_series(&svc, Some(true)).unwrap();
+        assert_eq!(series_shown[0].count, 2);
+        let sid = series_shown[0].id.clone();
 
         let hidden = resolve_series_volumes(&svc, &sid, None).unwrap();
         assert_eq!(hidden.len(), 1);

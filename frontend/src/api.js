@@ -95,9 +95,10 @@ export const api = {
   openInExplorer: (id) => call('open_in_explorer', { oid: id }),
 
   // 系列 / 分卷
-  series: () => call('get_series'),
+  series: (includeR18 = false) =>
+    call('get_series', { includeR18 }),
   seriesVolumes: (sid, includeR18 = false) =>
-    call('get_series_volumes', { sid, include_r18: includeR18 }),
+    call('get_series_volumes', { sid, includeR18 }),
 
   // 书签
   bookmarks: (oid) => call('list_bookmarks', { oid }),
