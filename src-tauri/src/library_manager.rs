@@ -248,14 +248,19 @@ fn is_cross_device_error(err: &std::io::Error) -> bool {
     // 兼容 MSRV 1.77（ErrorKind::CrossesDevices 在 1.85 才稳定）：
     // Windows ERROR_NOT_SAME_DEVICE = 17，Unix EXDEV = 18
     #[cfg(target_os = "windows")]
-    if err.raw_os_error() == Some(17) {
-        return true;
-    }
+    const EXDEV: i32 = 17;
     #[cfg(unix)]
-    if err.raw_os_error() == Some(18) {
-        return true;
+    const EXDEV: i32 = 18;
+
+    #[cfg(any(target_os = "windows", unix))]
+    {
+        err.raw_os_error() == Some(EXDEV)
     }
-    false
+    #[cfg(not(any(target_os = "windows", unix)))]
+    {
+        let _ = err;
+        false
+    }
 }
 
 fn dir_stats(dir: &Path) -> Result<(usize, u64), String> {
