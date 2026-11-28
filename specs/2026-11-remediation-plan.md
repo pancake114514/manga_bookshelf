@@ -2,11 +2,11 @@
 
 | 项 | 内容 |
 | --- | --- |
-| 规格版本 | 2026-11 第 5 版 |
+| 规格版本 | 2026-11 第 6 版 |
 | 上游规格 | [SPEC.md](../SPEC.md) |
-| 任务状态 | **Phase 0 + Phase 1 + Phase 2 + Phase 3（含网格重排平滑动画与 R-18 FLIP）已提交推送（待真机冒烟）；Phase 4 待排期** |
-| 代码基线 | 分支 `master` @ `d5fd36a`（已完成 Phase 0–3 + FLIP 网格重排含 R-18 切换；Schema v5；Rust 102 项单测；前端 ESLint + `checkJs` + 3 个测试套件） |
-| 已完成范围 | **Phase 0 + Phase 1 + Phase 2 + Phase 3（相对路径演进、跨盘迁移、SQL 下推、网格重排动画与 R-18 FLIP）—— ✅ 已合入 `master`** |
+| 任务状态 | **Phase 0 – Phase 4 全部修复与重构已实施（自动化门禁全绿，待真机冒烟）** |
+| 代码基线 | 分支 `master @ f65df0a` + Phase 4 全部改动（Schema v5；Rust 103 项单测；CI 全端门禁；4 个前端测试套件） |
+| 已完成范围 | **Phase 0 + Phase 1 + Phase 2 + Phase 3 + Phase 4 —— ✅ 已全部完成** |
 
 ---
 
@@ -139,40 +139,12 @@ flowchart LR
   - 协议清理：`get_objects` 的 `filters` 去掉 JSON 字符串二次序列化，直接接收 `Option<HashMap<String, Vec<String>>>`。
 - **前端网格重排平滑动画（需求追加）**：新增纯计算模块 `reflow.js`（及 `reflow.test.mjs`）与 `useGridReflow.js`（`ResizeObserver` + WAAPI 合成层 FLIP 动画），接入 `Bookshelf.vue`（书架卡片/分组头随窗口或侧栏缩放、密度切换、分组折叠与 **R-18 显隐切换** 丝滑移动；R-18 切换保留当前 `renderCount` 预算并对新显现卡片叠加同曲线纯 `opacity` 淡入，不再触发整批右出左入）及 `DirectoryView.vue`（缩略图网格重排）。
 
-### Phase 4：架构解耦、组件模块化、CI 收口与无障碍收尾（待排期）
+### Phase 4：架构解耦、组件模块化、CI 收口与无障碍收尾 —— ✅ 已完成（4A–4D）
 
-剩余待做项按风险与依赖拆为 4 个可执行批次（建议按 `4A → 4B → 4C → 4D` 顺序推进）：
-
-#### Batch 4A：CI 门禁与依赖收口（低风险、优先）
-| 目标文件 | 规划改动 |
-| --- | --- |
-| `.github/workflows/ci.yml` | 在 `build-test` 中补入前端 `npm test`、`npm run lint`、`npm run typecheck`，闭合当前 CI 只跑 `vite build` 的静态与单测缺口。 |
-| `src-tauri/Cargo.toml` | 将 `tauri-plugin-single-instance` 从 `2.0.0-rc.5` 升级至稳定版 `2`（同步更新 `Cargo.lock`）。 |
-| `frontend/src/main.js` | 全局屏蔽右键与调试快捷键改为按 `import.meta.env.DEV` 放开 F12 / DevTools，方便本地排障同时保留发布态安全边界。 |
-
-#### Batch 4B：后端分层解耦与错误/协议收口
-| 目标文件 | 规划改动 |
-| --- | --- |
-| `src-tauri/src/path_utils.rs`（新建）、`service.rs`（2,641 行）、`library_manager.rs`（895 行） | 抽离纯路径规整/相对路径转换工具函数（`strip_win_verbatim`、`normalize_path`、`normalize_lexical_key`、`is_relative_to`、`to_stored_rel_path`、`resolve_stored_path` 等），彻底打破 `service` ↔ `library_manager` 的循环依赖。 |
-| `src-tauri/src/db.rs`（1,694 行） | 私有化 `Database::conn`（移除 `pub`）并统一暴露 `Database::transaction(...)`；清理 `db.rs` 剩余 10 处 `.filter_map(Result::ok)` 与隐式 `.unwrap_or`，避免静默吞错。 |
-| `src-tauri/src/protocol.rs`（新建）、`commands.rs`（1,046 行）、`lib.rs` | 将 `mangashelf://` URL 解析、缩略图参数解码与单飞分发迁出 `commands.rs`（直接传递 `(u32, u32)` 尺寸元组），保持 `commands.rs` 纯做 IPC 适配；修复 `set_config_value` 对配置值的 trim 与长度上限校验及 `config::db_path()` 约束。 |
-| `src-tauri/src/commands.rs`、`error.rs` | 剩余仅返回 `Result<_, String>` 的写/查询命令逐步收敛为结构化 `AppError`，集中定义 IPC DTO，不再直接暴露内部 DB 行结构体。 |
-
-#### Batch 4C：前端大组件模块化与交互细修
-| 目标文件 | 规划改动 |
-| --- | --- |
-| `frontend/src/components/Reader.vue`（771 行） | 按职责拆出自由缩放/平移、双页对齐、进度条拖拽与预载/书签 composable，降低单文件状态耦合。 |
-| `frontend/src/components/Bookshelf.vue`（713 行）、`ObjectCard.vue`（192 行） | 拆出筛选/分组、多选批处理与卡片操作 composable；将 `ObjectCard.vue` 的 `n-dropdown` 右键菜单上提为 `Bookshelf.vue` 单实例共享，减少每卡独立浮层开销。 |
-| `frontend/src/components/ImportDialog.vue`（431 行） | 拆出批量队列扫描/执行逻辑，收窄弹窗组件体积。 |
-| `frontend/src/components/DirectoryView.vue`（186 行）、`TagFields.vue`（71 行） | 为 `DirectoryView.vue` 补齐大目录渐进渲染与缩略图键盘打开（Enter/Space）；简化 `TagFields.vue` 外层 + 5 类目双向 `watch` 回流逻辑。 |
-| `frontend/src/composables/useHotkeys.js`（新建）、`sidebar.js`、`TopBar.vue`、`windowState.js` | 引入集中式快捷键与弹窗栈协调器（避免阅读器/书架/弹窗 Esc 冲突）；修复 `sidebar.js` 监听器清理、`TopBar.vue` 在详情页发起搜索自动切回书架、`windowState.js` 拖拽 vs 双击距离判定。 |
-
-#### Batch 4D：无障碍、样式收口与组件测试
-| 目标文件 | 规划改动 |
-| --- | --- |
-| `DirectorySidebar.vue`、`TopBar.vue`、`DirectoryView.vue`、`ObjectCard.vue` | 书签行、搜索建议项、详情缩略图改用语义 `<button>`/`aria-label`/`:focus-within` 并补全 ARIA 角色；修正 `ObjectCard.vue` 徽标重叠与单页阅读进度展示细节。 |
-| `frontend/src/theme.js`、`styles.css`、`App.vue` | 将 `.app-shell .n-button` 等覆写规则迁入 Naive UI `themeOverrides`；视口容器从 `100vh` 收口为 `flex: 1`。 |
-| `frontend/test/*` | 补充关键交互/组件层单元测试，配合 `4A` 接入 CI。 |
+- **Batch 4A（CI 门禁与依赖收口）**：[ci.yml](../.github/workflows/ci.yml) 已补充 `npm test`、`npm run lint`、`npm run typecheck`；`src-tauri/Cargo.toml` 已将 `tauri-plugin-single-instance` 升为稳定版 `2`；`frontend/src/main.js` 按 `import.meta.env.DEV` 开发模式放开 F12 / DevTools。
+- **Batch 4B（后端分层解耦）**：新建 `path_utils.rs` 并使 `library_manager.rs` 不再依赖 `service`，由 `LibraryService::migrate_library` 统筹三阶段迁移；私有化 `Database::conn`（新增 `transaction`/`db_path`/`rollback_if_in_tx`/`storage_path_ids_ci`/`list_object_storage_paths`）并消除 `db.rs` 全部 10 处 `.filter_map(ok)`；新建 `protocol.rs` 承接 URL 解析、直接传 `(u32, u32)`、有界 `ProtocolPool` 与响应构建；收紧 `set_config_value`（trim 键名 + `4096B` 值上限）与 `config::db_path()`（`PathBuf` + trim `MANGASHELF_DB`）。（已有存量命令继续沿用 `Result<_, String>` + 前端 `ApiError` 适配，未引入破坏性签名改写。）
+- **Batch 4C（前端组件拆层与交互）**：新增集中快捷键协调器 `useHotkeys.js`，拆出 `useReaderBookmarks.js`、`useReaderViewport.js`、`useShelfBatch.js`、`useBatchImport.js`；将 `ObjectCard` 右键 `<n-dropdown>` 上提至 `Bookshelf` 单实例；`DirectoryView` 增加 120/批渐进渲染与键盘打开；`TagFields` 改单向受控绑定；修复 `sidebar.js` 监听器清理、`TopBar` 详情页搜索切回书架/外清同步与 `windowState` 6px 双击距离防抖。
+- **Batch 4D（无障碍、主题与单测）**：`DirectorySidebar`/`TagSidebar`/`TopBar` 补语义 `<button>` / `aria-pressed` / `aria-current` / `rail` 键盘操作；`ObjectCard` `.done-badge` 移至右下角并支持 `:focus-within` 显现操作层；`utils.readProgressPct` 对单页对象返回 `100`；`theme.js` `themeOverrides.Button` 收口 Naive 按钮令牌、`.app-shell` / `.boot-*` 改 `height: 100%`/`flex: 1`；新增 `frontend/test/utils.test.mjs`。
 
 ---
 

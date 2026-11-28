@@ -38,11 +38,12 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, watchEffect } from 'vue'
+import { computed, onMounted, watchEffect } from 'vue'
 import { NConfigProvider, NMessageProvider, NDialogProvider, NSpin, NResult, NButton } from 'naive-ui'
 import { store, boot, refreshActiveView } from './store'
 import { naiveTheme, themeOverrides, cssVars } from './theme'
 import { toggleSidebar } from './sidebar'
+import { useHotkey } from './composables/useHotkeys'
 import SetupGate from './components/SetupGate.vue'
 import TitleBar from './components/TitleBar.vue'
 import TopBar from './components/TopBar.vue'
@@ -66,22 +67,22 @@ watchEffect(() => {
 const showSidebar = computed(() => store.view.name === 'shelf')
 const showTitleBar = computed(() => !store.ready || !store.storageRoot)
 
-// Ctrl+B：切换当前视图侧栏（输入框内不劫持）
-function onKey(e) {
-  if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'b') return
-  const t = e.target
-  if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return
+// Ctrl+B：切换当前视图侧栏（输入框内与模态窗由集中协调器自动屏蔽）
+useHotkey((e) => {
+  if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'b') return false
   const v = store.view.name
-  if (v === 'shelf' || v === 'directory') { e.preventDefault(); toggleSidebar(v) }
-}
+  if (v !== 'shelf' && v !== 'directory') return false
+  e.preventDefault()
+  toggleSidebar(v)
+  return true
+}, { priority: 10 })
 
 function retry() { boot() }
-onMounted(() => { boot(); window.addEventListener('keydown', onKey) })
-onUnmounted(() => window.removeEventListener('keydown', onKey))
+onMounted(() => { boot() })
 </script>
 
 <style scoped>
 .boot-loading, .boot-error {
-  height: 100vh; display: flex; align-items: center; justify-content: center;
+  flex: 1; height: 100%; display: flex; align-items: center; justify-content: center;
 }
 </style>

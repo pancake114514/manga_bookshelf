@@ -76,7 +76,52 @@ export function naiveTheme(theme) {
 }
 
 export function themeOverrides(theme) {
-  return { common: theme === 'dark' ? darkCommon : lightCommon }
+  const c = theme === 'dark' ? darkCommon : lightCommon
+  return {
+    common: c,
+    Button: {
+      waveOpacity: 0,
+      borderRadiusTiny: '0px',
+      borderRadiusSmall: '0px',
+      borderRadiusMedium: '0px',
+      borderRadiusLarge: '0px',
+      border: `1px solid ${c.borderStrongColor}`,
+      borderHover: `1px solid ${c.textColorBase}`,
+      borderPressed: `1px solid ${c.textColorBase}`,
+      borderFocus: `1px solid ${c.textColorBase}`,
+      colorHover: c.textColorBase,
+      textColorHover: c.bodyColor,
+      colorPressed: c.textColorBase,
+      textColorPressed: c.bodyColor,
+      colorFocus: c.textColorBase,
+      textColorFocus: c.bodyColor,
+      colorPrimary: c.primary,
+      colorHoverPrimary: c.primaryHover,
+      colorPressedPrimary: c.primaryPressed,
+      colorFocusPrimary: c.primaryHover,
+      textColorPrimary: '#fff',
+      textColorHoverPrimary: '#fff',
+      textColorPressedPrimary: '#fff',
+      textColorFocusPrimary: '#fff',
+      borderPrimary: '1px solid transparent',
+      borderHoverPrimary: '1px solid transparent',
+      borderPressedPrimary: '1px solid transparent',
+      borderFocusPrimary: '1px solid transparent',
+      colorError: c.r18Color,
+      colorHoverError: c.primaryHover,
+      colorPressedError: c.primaryPressed,
+      colorFocusError: c.primaryHover,
+      textColorError: '#fff',
+      textColorHoverError: '#fff',
+      textColorPressedError: '#fff',
+      textColorFocusError: '#fff',
+      borderError: '1px solid transparent',
+      borderHoverError: '1px solid transparent',
+      borderPressedError: '1px solid transparent',
+      borderFocusError: '1px solid transparent',
+      opacityDisabled: '0.45',
+    },
+  }
 }
 
 // 返回可直接绑定到 :style 的 CSS 自定义属性对象

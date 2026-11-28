@@ -14,12 +14,15 @@ export function toggleSidebar(view) {
   setSidebarCollapsed(view, !store.ui.sidebar[view])
 }
 
+let activeCleanup = null
+
 // 拖动分隔条：pointermove 实时调宽，低于吸附阈值进入收起态预览；
 // 从收起细条向右拖 = 直接拖出恢复。拖动期间置 store.sidebarDragging
 // 供全局禁用宽度过渡（否则拖动会拖着动画尾巴）
 export function startSidebarDrag(view, e) {
   if (e.button !== 0) return
   e.preventDefault()
+  activeCleanup?.()
   const startX = e.clientX
   const startW = sidebarWidth(view)
   store.sidebarDragging = view
@@ -32,13 +35,19 @@ export function startSidebarDrag(view, e) {
       store.sidebarW[view] = Math.round(Math.max(SIDEBAR_MIN, w))
     }
   }
-  const up = () => {
+  const finish = () => {
     window.removeEventListener('pointermove', move)
-    window.removeEventListener('pointerup', up)
+    window.removeEventListener('pointerup', finish)
+    window.removeEventListener('pointercancel', finish)
+    window.removeEventListener('blur', finish)
+    activeCleanup = null
     store.sidebarDragging = null
     setSidebarCollapsed(view, store.ui.sidebar[view])
     if (!store.ui.sidebar[view]) setSidebarWidth(view, store.sidebarW[view])
   }
+  activeCleanup = finish
   window.addEventListener('pointermove', move)
-  window.addEventListener('pointerup', up)
+  window.addEventListener('pointerup', finish)
+  window.addEventListener('pointercancel', finish)
+  window.addEventListener('blur', finish)
 }

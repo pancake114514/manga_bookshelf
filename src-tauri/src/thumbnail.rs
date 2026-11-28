@@ -55,7 +55,7 @@ const THUMB_GEN_VERSION: u32 = 2;
 /// 缓存前缀（基于生成器版本+词法规范化源路径+尺寸的 hash，不含 mtime），
 /// 用于按路径精确清理所有版本；词法规范化消除 Windows 盘符大小写/斜杠/`\\?\` 差异
 fn thumb_prefix(cache_dir: &str, source_path: &str, size: (u32, u32)) -> PathBuf {
-    let norm = crate::library_manager::normalize_lexical_key(source_path);
+    let norm = crate::path_utils::normalize_lexical_key(source_path);
     let mut hasher = Sha256::new();
     hasher.update(format!("v{THUMB_GEN_VERSION}:{norm}{size:?}").as_bytes());
     let h = hex::encode(&hasher.finalize()[..16]);

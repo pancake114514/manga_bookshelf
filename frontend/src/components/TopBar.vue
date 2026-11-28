@@ -21,11 +21,11 @@
         </n-input>
         <!-- 搜索建议：匹配标签值/系列名，标注类别；点击以该词发起搜索 -->
         <div v-if="suggestOpen && suggestions.length" class="suggest-panel">
-          <div v-for="s in suggestions" :key="s.key" class="suggest-item"
-               @mousedown.stop.prevent="pickSuggestion(s)">
+          <button v-for="s in suggestions" :key="s.key" type="button" class="suggest-item"
+                  @mousedown.stop.prevent="pickSuggestion(s)">
             <span class="suggest-type">{{ s.type }}</span>
             <span class="suggest-value">{{ s.value }}</span>
-          </div>
+          </button>
         </div>
       </div>
       <div class="spacer" />
@@ -48,12 +48,13 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch } from 'vue'
 import { NInput, NButton, NSwitch, NSpin } from 'naive-ui'
 import { store, toggleTheme } from '../store'
 import { catLabel } from '../constants'
 import { debounce } from '../utils'
 import { barMouseDown } from '../windowState'
+import { useHotkey } from '../composables/useHotkeys'
 import WindowControls from './WindowControls.vue'
 import {
   IconSearch, IconMoon, IconSun, IconLibrary, IconFolderPlus,
@@ -63,8 +64,16 @@ const kw = ref(store.keyword)
 const searchEl = ref(null)
 const suggestOpen = ref(false)
 
-const applyKeyword = debounce(v => { store.keyword = v }, 200)
+const applyKeyword = debounce(v => {
+  store.keyword = v
+  if ((v || '').trim() && store.view.name === 'directory') {
+    store.view = { name: 'shelf' }
+  }
+}, 200)
 watch(kw, applyKeyword)
+watch(() => store.keyword, v => {
+  if (v !== kw.value) kw.value = v
+})
 
 // ── 搜索建议：当前输入匹配标签值与系列名，标注类别（作者/系列优先） ──
 const suggestions = computed(() => {
@@ -97,17 +106,16 @@ const suggestions = computed(() => {
 
 function pickSuggestion(s) {
   kw.value = s.value            // 触发 watch → store.keyword → 书架搜索
+  if (store.view.name === 'directory') store.view = { name: 'shelf' }
   suggestOpen.value = false
 }
 
-function onKey(e) {
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
-    e.preventDefault()
-    searchEl.value?.focus()
-  }
-}
-onMounted(() => window.addEventListener('keydown', onKey))
-onUnmounted(() => window.removeEventListener('keydown', onKey))
+useHotkey((e) => {
+  if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'f') return false
+  e.preventDefault()
+  searchEl.value?.focus()
+  return true
+}, { priority: 20, allowInInput: true })
 </script>
 
 <style scoped>
@@ -150,6 +158,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKey))
 }
 .suggest-item {
   display: flex; align-items: center; gap: 8px;
+  width: 100%; border: none; background: transparent; text-align: left; font: inherit; color: inherit;
   padding: 7px 12px; font-size: 13px; cursor: pointer;
 }
 .suggest-item:hover { background: var(--chip-bg); }

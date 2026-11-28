@@ -1,7 +1,7 @@
 /* 全局样式：设计令牌与书架网格动画（与设计稿一致） */
 
 * { margin: 0; padding: 0; box-sizing: border-box; }
-html, body, #app { height: 100%; }
+html, body, #app, #app > .n-config-provider { height: 100%; }
 body {
   font-family: "Inter", "Helvetica Neue", "Segoe UI", "Microsoft YaHei UI", sans-serif;
   overflow: hidden;
@@ -23,7 +23,7 @@ img { -webkit-user-drag: none; }
 }
 
 .app-shell {
-  height: 100vh; display: flex; flex-direction: column;
+  height: 100%; display: flex; flex-direction: column;
   /* 布局令牌：--sidebar-w 为顶栏 logo 虚拟框固定宽（228px，与侧栏实际宽度解耦——
      侧栏可收起/拖动调宽，顶栏布局恒定）；--content-pad 为内容区水平留白 */
   --sidebar-w: 228px;
@@ -82,40 +82,9 @@ img { -webkit-user-drag: none; }
 /* 主题令牌（--bg/--text/...）由 theme.js 的 cssVars() 注入 .app-shell，此处不再重复定义 */
 /* 风格：Minimalism & Swiss Style——纯黑白单色 + 瑞士红单一强调，直角，无阴影/渐变/模糊 */
 
-/* ── 瑞士扁平按钮（覆盖 .app-shell 内 naive-ui 按钮材质） ──
-   纪律：直角、无阴影、无模糊。默认描边透明底；hover 反色（ink/bg 互换）；
-   primary/error 为强调色实底；按压不做位移缩放，仅以颜色反馈 */
-.app-shell .n-button {
-  border-radius: 0;
-  background-color: transparent;
-  box-shadow: none;
-  transition: background-color .2s, color .2s, border-color .2s;
-}
-.app-shell .n-button:not(.n-button--quaternary-type):not(.n-button--tertiary-type) .n-button__border {
-  border-color: var(--border-strong);
-  transition: border-color .2s;
-}
-.app-shell .n-button:not(.n-button--disabled-type):not(.n-button--quaternary-type):not(.n-button--tertiary-type):hover {
-  background-color: var(--text);
-  color: var(--bg);
-}
-.app-shell .n-button:not(.n-button--disabled-type):not(.n-button--quaternary-type):not(.n-button--tertiary-type):hover .n-button__border {
-  border-color: var(--text);
-}
+/* ── 瑞士扁平按钮：核心色彩/边框/圆角由 theme.js themeOverrides.Button 统一下发 ── */
+.app-shell .n-button { box-shadow: none; }
 .app-shell .n-button:not(.n-button--disabled-type):active { transform: none; }
-.app-shell .n-button--disabled-type { opacity: .45; }
-
-/* 主/危险按钮：强调色实底白字，hover 仅提亮 */
-.app-shell .n-button--primary-type { background-color: var(--ms-primary); color: #fff; }
-.app-shell .n-button--primary-type .n-button__border,
-.app-shell .n-button--error-type .n-button__border { border-color: transparent; }
-.app-shell .n-button--primary-type:not(.n-button--disabled-type):hover {
-  background-color: var(--ms-primary); color: #fff; filter: brightness(1.12);
-}
-.app-shell .n-button--error-type { background-color: var(--ms-danger); color: #fff; }
-.app-shell .n-button--error-type:not(.n-button--disabled-type):hover {
-  background-color: var(--ms-danger); color: #fff; filter: brightness(1.12);
-}
 
 /* 封面悬浮操作钮（quaternary 图标钮）：半透明黑实底直角，叠在封面上清晰可见 */
 .hover-overlay .n-button {
@@ -201,7 +170,8 @@ img { -webkit-user-drag: none; }
   background: var(--ms-overlay);
   opacity: 0; transition: opacity .2s;
 }
-.obj-card:hover .hover-overlay { opacity: 1; }
+.obj-card:hover .hover-overlay,
+.obj-card:focus-within .hover-overlay { opacity: 1; }
 .hover-overlay .ov-title {
   font-size: 13px; font-weight: 600;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;

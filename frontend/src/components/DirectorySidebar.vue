@@ -12,29 +12,33 @@
       <div v-if="vols.length > 1" class="side-group">
         <div class="side-title">系列 · {{ obj.series_name }}</div>
         <div class="vol-list">
-          <div v-for="v in vols" :key="v.id" class="vol-row"             :class="{ current: v.id === obj.id }"
-               :title="v.id === obj.id ? v.name : `打开「${v.name}」`"
-               @click="v.id !== obj.id && openVol(v)">
+          <button v-for="v in vols" :key="v.id" type="button" class="vol-row"
+                  :class="{ current: v.id === obj.id }"
+                  :aria-current="v.id === obj.id ? 'page' : undefined"
+                  :aria-label="v.id === obj.id ? `${v.name}（当前卷）` : `打开 ${v.name}`"
+                  :title="v.id === obj.id ? v.name : `打开「${v.name}」`"
+                  @click="v.id !== obj.id && openVol(v)">
             <img class="vol-cover" :src="v.cover_url" alt=""
                  @error="e => e.target.style.visibility = 'hidden'">
             <div class="vol-meta">
               <div class="vol-label">{{ v.volume != null ? `第 ${v.volume} 卷` : v.name }}</div>
               <div class="vol-sub">{{ v.image_count }} 张</div>
             </div>
-          </div>
+          </button>
         </div>
       </div>
 
       <div v-if="bookmarks.length" class="side-group">
         <div class="side-title">书签</div>
         <div class="bm-list">
-          <div v-for="b in bookmarks" :key="b.id" class="bm-row"
-               :title="b.note ? `P${b.page_idx + 1}：${b.note}` : `跳到第 ${b.page_idx + 1} 页`"
-               @click="goBookmark(b)">
+          <button v-for="b in bookmarks" :key="b.id" type="button" class="bm-row"
+                  :aria-label="b.note ? `跳到第 ${b.page_idx + 1} 页：${b.note}` : `跳到第 ${b.page_idx + 1} 页`"
+                  :title="b.note ? `P${b.page_idx + 1}：${b.note}` : `跳到第 ${b.page_idx + 1} 页`"
+                  @click="goBookmark(b)">
             <span class="bm-ico"><IconBookmark :size="11" /></span>
             <span class="bm-page">P{{ b.page_idx + 1 }}</span>
             <span class="bm-note">{{ b.note || obj.images[b.page_idx]?.filename || '' }}</span>
-          </div>
+          </button>
         </div>
       </div>
 
@@ -49,8 +53,12 @@
     </div>
 
     <!-- 收起态细条：点击任意处展开 -->
-    <div class="side-rail" title="展开侧栏（Ctrl+B）" @click="toggleSidebar('directory')">
-      <button class="side-toggle"><IconChevronRight :size="13" /></button>
+    <div class="side-rail" role="button" tabindex="0" title="展开侧栏（Ctrl+B）"
+         aria-label="展开侧栏"
+         @click="toggleSidebar('directory')"
+         @keydown.enter.prevent="toggleSidebar('directory')"
+         @keydown.space.prevent="toggleSidebar('directory')">
+      <button class="side-toggle" tabindex="-1"><IconChevronRight :size="13" /></button>
       <span class="rail-label">分卷·书签</span>
     </div>
     <div class="side-divider" title="拖动调整宽度，双击收起/展开"
@@ -150,6 +158,7 @@ async function openFolder() {
 }
 .vol-row {
   display: flex; align-items: center; gap: 8px;
+  width: 100%; background: transparent; text-align: left; font: inherit; color: inherit;
   padding: 4px; cursor: pointer;
   /* 常驻透明边框：选中态只换颜色——描边画在盒内不被滚动容器裁切，且布局零位移 */
   border: 1px solid transparent;
@@ -173,6 +182,7 @@ async function openFolder() {
 .bm-list { display: flex; flex-direction: column; gap: 4px; }
 .bm-row {
   display: flex; align-items: center; gap: 7px;
+  width: 100%; border: none; background: transparent; text-align: left; font: inherit; color: inherit;
   padding: 4px 6px; cursor: pointer;
   font-size: 12px; transition: background .15s;
 }

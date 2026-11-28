@@ -1,5 +1,5 @@
 <template>
-  <main ref="dirViewEl" class="dir-view" v-if="detail">
+  <main ref="dirViewEl" class="dir-view" v-if="detail" @scroll="onDirScroll">
     <div class="info-bar">
       <n-button size="small" @click="back"><IconBack :size="14" /> 书架</n-button>
       <div class="info-row">
@@ -32,20 +32,25 @@
 
     <div class="grid-wrap">
       <div class="thumb-grid">
-        <div v-for="(img, i) in detail.images" :key="img.id" class="thumb-card"
-             @dblclick="openAt(i)">
+        <div v-for="(img, i) in visibleImages" :key="img.id" class="thumb-card"
+             role="button" tabindex="0"
+             :aria-label="`打开第 ${i + 1} 页：${img.filename}`"
+             @dblclick="openAt(i)"
+             @keydown.enter.prevent="openAt(i)"
+             @keydown.space.prevent="openAt(i)">
           <!-- 该页书签标记 -->
           <span v-if="bmSet.has(i)" class="bm-badge" title="已加书签"><IconBookmark :size="10" /></span>
           <img :src="img.thumb_url" loading="lazy" alt="">
           <span class="fname">{{ img.filename }}</span>
         </div>
       </div>
+      <div ref="dirSentinelEl" class="dir-sentinel" aria-hidden="true" />
     </div>
   </main>
 </template>
 
 <script setup>
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { NButton, NRate, useMessage } from 'naive-ui'
 import { api } from '../api'
 import { store, loadDirectoryBookmarks } from '../store'
@@ -53,15 +58,51 @@ import { catLabel } from '../constants'
 import { IconBack, IconPlay, IconBookmark } from './icons'
 import { useGridReflow } from '../composables/useGridReflow'
 
+const DIR_RENDER_INITIAL = 120
+const DIR_RENDER_BATCH = 120
+
 const props = defineProps({ obj: { type: Object, required: true } })
 const message = useMessage()
 const detail = computed(() => props.obj)
 const dirViewEl = ref(null)
+const dirSentinelEl = ref(null)
+const dirRenderCount = ref(DIR_RENDER_INITIAL)
+const visibleImages = computed(() => (props.obj?.images || []).slice(0, dirRenderCount.value))
 
 // 缩略图网格随窗口/侧栏宽度变化平滑重排
 const { sync: syncThumbLayout } = useGridReflow(dirViewEl, '.thumb-card')
 watch([() => props.obj?.id, () => props.obj?.images?.length], () => {
+  dirRenderCount.value = DIR_RENDER_INITIAL
   syncThumbLayout()
+})
+watch(dirRenderCount, () => {
+  syncThumbLayout({ preserveActive: true })
+})
+
+function onDirScroll(e) {
+  const totalImgs = props.obj?.images?.length || 0
+  if (dirRenderCount.value >= totalImgs) return
+  const el = e.currentTarget
+  if (el.scrollTop + el.clientHeight >= el.scrollHeight - 600) {
+    dirRenderCount.value += DIR_RENDER_BATCH
+  }
+}
+
+let dirObserver = null
+onMounted(() => {
+  if (typeof IntersectionObserver !== 'undefined' && dirSentinelEl.value) {
+    dirObserver = new IntersectionObserver(entries => {
+      const totalImgs = props.obj?.images?.length || 0
+      if (entries.some(e => e.isIntersecting) && dirRenderCount.value < totalImgs) {
+        dirRenderCount.value += DIR_RENDER_BATCH
+      }
+    }, { root: dirViewEl.value, rootMargin: '600px' })
+    dirObserver.observe(dirSentinelEl.value)
+  }
+})
+onUnmounted(() => {
+  dirObserver?.disconnect()
+  dirObserver = null
 })
 
 // 与 DirectorySidebar 共享同一份书签状态，由 store 代际守卫同步加载
@@ -154,6 +195,7 @@ function continueRead() {
 .tag.clickable:hover { background: var(--ms-primary); color: #fff; }
 .no-tag { font-size: 12px; opacity: .5; }
 .grid-wrap { flex: none; padding: 20px; }   /* 滚动已上移至 .dir-view，此处只留内边距 */
+.dir-sentinel { height: 1px; pointer-events: none; }
 .thumb-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, 150px);   /* 固定列宽，不随窗口伸缩 */

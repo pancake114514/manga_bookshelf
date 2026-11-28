@@ -5,7 +5,7 @@
        @dblclick.stop="!selectMode && $emit('open', obj)"
        @keydown.enter="!selectMode && $emit('open', obj)"
        @keydown.space.prevent="selectMode && $emit('toggle-select', obj.id)"
-       @contextmenu.prevent="onContextMenu">
+       @contextmenu.prevent="$emit('context-menu', obj, $event)">
     <div class="cover-box">
       <!-- 封面加载失败（无封面/文件缺失）时隐藏 img，显示容器底色的空白卡片而非破碎图标 -->
       <img v-if="coverOk" :src="coverUrl" loading="lazy" alt="" @error="coverOk = false">
@@ -49,20 +49,14 @@
         <span v-else>{{ timeLabel }}</span>
       </div>
     </div>
-
-    <!-- 右键自定义菜单（替代 WebView 默认菜单） -->
-    <n-dropdown trigger="manual" :show="ctxMenu.show" :x="ctxMenu.x" :y="ctxMenu.y"
-                :options="menuOptions" placement="bottom-start"
-                @select="onMenuSelect" @clickoutside="ctxMenu.show = false" />
   </div>
 </template>
 
 <script setup>
-import { computed, reactive, ref, watch, h } from 'vue'
-import { NButton, NRate, NDropdown, useMessage } from 'naive-ui'
-import { api } from '../api'
+import { computed, ref, watch } from 'vue'
+import { NButton, NRate } from 'naive-ui'
 import { readProgressPct } from '../utils'
-import { IconLock, IconPlay, IconEdit, IconImage, IconTrash, IconCheck, IconStarFill, IconFolder } from './icons'
+import { IconLock, IconPlay, IconEdit, IconImage, IconTrash, IconCheck, IconStarFill } from './icons'
 
 const props = defineProps({
   obj: { type: Object, required: true },
@@ -71,41 +65,7 @@ const props = defineProps({
   selectMode: { type: Boolean, default: false },
   selected: { type: Boolean, default: false },
 })
-const emit = defineEmits(['open', 'read', 'edit', 'cover', 'del', 'rate', 'toggle-select', 'reveal'])
-const message = useMessage()
-
-// ── 右键菜单 ─────────────────────────────────────────────
-const ctxMenu = reactive({ show: false, x: 0, y: 0 })
-const renderIcon = (Icon) => () => h(Icon, { size: 15 })
-const menuOptions = [
-  { label: '在资源管理器中打开', key: 'explore', icon: renderIcon(IconFolder) },
-  { type: 'divider' },
-  { label: '继续阅读', key: 'read', icon: renderIcon(IconPlay) },
-  { label: '编辑对象信息', key: 'edit', icon: renderIcon(IconEdit) },
-  { label: '设置封面图', key: 'cover', icon: renderIcon(IconImage) },
-  { type: 'divider' },
-  { label: '删除', key: 'del', icon: renderIcon(IconTrash), props: { style: 'color: var(--ms-accent-text);' } },
-]
-
-function onContextMenu(e) {
-  ctxMenu.x = e.clientX
-  ctxMenu.y = e.clientY
-  ctxMenu.show = true
-}
-
-async function onMenuSelect(key) {
-  ctxMenu.show = false
-  // 打开目录为本组件内直接调用后端，其余复用已有 emit
-  if (key === 'explore') {
-    try {
-      await api.openInExplorer(props.obj.id)
-    } catch (err) {
-      message.error(`打开失败：${err?.message || err}`)
-    }
-    return
-  }
-  emit(key, props.obj)
-}
+defineEmits(['open', 'read', 'edit', 'cover', 'del', 'rate', 'toggle-select', 'reveal', 'context-menu'])
 
 const isR18 = computed(() => !!props.obj.tags?.r18)
 const rating = computed(() => Number(props.obj.tags?.rating?.[0] || 0))
@@ -183,7 +143,7 @@ const timeLabel = computed(() => {
 }
 .read-progress .fill { height: 100%; background: var(--ms-primary); }
 .done-badge {
-  position: absolute; top: 8px; right: 8px; z-index: 3;
+  position: absolute; bottom: 8px; right: 8px; z-index: 3;
   display: inline-flex; align-items: center; gap: 3px;
   font-size: 10px; line-height: 1; padding: 3px 6px;
   background: rgba(0, 0, 0, .55); color: #fff;

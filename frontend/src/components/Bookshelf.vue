@@ -50,7 +50,8 @@
           :revealed="revealedSet.has(o.id)"
           :select-mode="selectMode" :selected="selected.has(o.id)"
           @open="openDir" @read="openReader" @edit="editObj" @cover="changeCover" @del="delObj"
-          @rate="rateObj" @toggle-select="toggleSelect" @reveal="revealObj" />
+          @rate="rateObj" @toggle-select="toggleSelect" @reveal="revealObj"
+          @context-menu="openCardMenu" />
       </div>
 
       <!-- 系列分组视图 -->
@@ -67,7 +68,8 @@
               :revealed="revealedSet.has(o.id)"
               :select-mode="selectMode" :selected="selected.has(o.id)"
               @open="openDir" @read="openReader" @edit="editObj" @cover="changeCover" @del="delObj"
-              @rate="rateObj" @toggle-select="toggleSelect" @reveal="revealObj" />
+              @rate="rateObj" @toggle-select="toggleSelect" @reveal="revealObj"
+              @context-menu="openCardMenu" />
           </div>
         </section>
       </template>
@@ -112,21 +114,29 @@
         </div>
       </template>
     </n-modal>
+    <!-- 共享单实例卡片右键菜单 -->
+    <n-dropdown trigger="manual" :show="ctxMenu.show" :x="ctxMenu.x" :y="ctxMenu.y"
+                :options="menuOptions" placement="bottom-start"
+                @select="onMenuSelect" @clickoutside="ctxMenu.show = false" />
   </main>
 </template>
 
 <script setup>
-import { ref, computed, watch, nextTick, onMounted, onUnmounted, h } from 'vue'
-import { useMessage, useDialog, NCheckbox, NSelect, NButton, NButtonGroup, NModal, NEmpty, NResult, NSpin } from 'naive-ui'
+import { ref, reactive, computed, watch, nextTick, onMounted, onUnmounted, h } from 'vue'
+import { useMessage, useDialog, NCheckbox, NDropdown, NSelect, NButton, NButtonGroup, NModal, NEmpty, NResult, NSpin } from 'naive-ui'
 import { api, dialog as fileDialog } from '../api'
 import { store, loadLibraryMeta, nextNavGen, isCurrentNavGen, setSort, setDensity, setGrouped } from '../store'
-import { CATS } from '../constants'
 import { readProgressPct } from '../utils'
-import { IconArrowUp, IconArrowDown, IconCheckSquare, IconX, IconGrid, IconList, IconChevronRight } from './icons'
+import {
+  IconArrowUp, IconArrowDown, IconCheckSquare, IconX, IconGrid, IconList,
+  IconChevronRight, IconFolder, IconPlay, IconEdit, IconImage, IconTrash,
+} from './icons'
 import ObjectCard from './ObjectCard.vue'
 import EditDialog from './EditDialog.vue'
 import TagFields from './TagFields.vue'
 import { useGridReflow } from '../composables/useGridReflow'
+import { useShelfBatch } from '../composables/useShelfBatch'
+import { useHotkey } from '../composables/useHotkeys'
 
 const message = useMessage()
 const dialog = useDialog()
@@ -316,13 +326,58 @@ const groups = computed(() => {
   return out
 })
 
-// 多选
-const selectMode = ref(false)
-const selected = ref(new Set())
-const batchShow = ref(false)
-const batchTags = ref({})
-const batchBusy = ref(false)
-const batchProgress = ref('')
+// 多选与批量操作（composable 拆层）
+const {
+  selectMode,
+  selected,
+  batchShow,
+  batchTags,
+  batchBusy,
+  batchProgress,
+  enterSelect,
+  exitSelect,
+  toggleSelect,
+  toggleAll,
+  openBatchTag,
+  runBatchTag,
+  confirmBatchDelete,
+} = useShelfBatch({ shown, message, dialog, onAfterDelete: () => silentReload() })
+
+// 共享右键菜单（书架单实例，避免每张卡片独立挂载浮层）
+const ctxMenu = reactive({ show: false, x: 0, y: 0, obj: null })
+const renderMenuIcon = Icon => () => h(Icon, { size: 15 })
+const menuOptions = [
+  { label: '在资源管理器中打开', key: 'explore', icon: renderMenuIcon(IconFolder) },
+  { type: 'divider' },
+  { label: '继续阅读', key: 'read', icon: renderMenuIcon(IconPlay) },
+  { label: '编辑对象信息', key: 'edit', icon: renderMenuIcon(IconEdit) },
+  { label: '设置封面图', key: 'cover', icon: renderMenuIcon(IconImage) },
+  { type: 'divider' },
+  { label: '删除', key: 'del', icon: renderMenuIcon(IconTrash), props: { style: 'color: var(--ms-accent-text);' } },
+]
+function openCardMenu(obj, e) {
+  ctxMenu.obj = obj
+  ctxMenu.x = e.clientX
+  ctxMenu.y = e.clientY
+  ctxMenu.show = true
+}
+async function onMenuSelect(key) {
+  const obj = ctxMenu.obj
+  ctxMenu.show = false
+  if (!obj) return
+  if (key === 'explore') {
+    try {
+      await api.openInExplorer(obj.id)
+    } catch (err) {
+      message.error(`打开失败：${err?.message || err}`)
+    }
+    return
+  }
+  if (key === 'read') openReader(obj)
+  else if (key === 'edit') editObj(obj)
+  else if (key === 'cover') changeCover(obj)
+  else if (key === 'del') delObj(obj)
+}
 
 const OUT_MS = 200
 let seq = 0
@@ -438,120 +493,17 @@ onMounted(async () => {
   }
 })
 
-// ── 多选 ──
-function enterSelect() { selectMode.value = true }
-function exitSelect() {
-  if (!selectMode.value && !selected.value.size) return
-  selectMode.value = false
-  selected.value = new Set()
-}
-function toggleSelect(id) {
-  const next = new Set(selected.value)
-  if (next.has(id)) next.delete(id)
-  else next.add(id)
-  selected.value = next
-}
-function toggleAll() {
-  selected.value = selected.value.size === shown.value.length
-    ? new Set()
-    : new Set(shown.value.map(o => o.id))
-}
-
-function openBatchTag() {
-  batchTags.value = {}
-  batchProgress.value = ''
-  batchShow.value = true
-}
-
-async function runBatchTag() {
-  const objs = shown.value.filter(o => selected.value.has(o.id))
-  if (!objs.length) return
-  const hasAnyTag = CATS.some(cat => (batchTags.value[cat] || []).length > 0)
-  const hasR18 = typeof batchTags.value.r18 === 'boolean'
-  if (!hasAnyTag && !hasR18) {
-    message.warning('请至少填写一个标签或选择 R-18 状态')
-    return
-  }
-  batchBusy.value = true
-  try {
-    let done = 0
-    for (const o of objs) {
-      const tags = { ...o.tags }
-      for (const cat of CATS) {
-        const add = batchTags.value[cat] || []
-        if (!add.length) continue
-        const cur = Array.isArray(tags[cat]) ? tags[cat] : []
-        tags[cat] = [...new Set([...cur, ...add])]
-      }
-      if (hasR18) tags.r18 = batchTags.value.r18
-      await api.updateObject(o.id, { tags })
-      o.tags = tags           // 本地同步，卡片标签即时更新
-      done++
-      batchProgress.value = `${done} / ${objs.length}`
-    }
-    message.success(`已为 ${done} 个对象更新标签`)
-    batchShow.value = false
+// Esc 退出多选（交由集中式快捷键协调器，模态窗打开时自动屏蔽）
+useHotkey((e) => {
+  if (e.key === 'Escape' && selectMode.value && !batchShow.value) {
     exitSelect()
-    loadLibraryMeta()
-  } catch (e) {
-    message.error(e.message)
-  } finally {
-    batchBusy.value = false
+    return true
   }
-}
+  return false
+}, { priority: 30 })
 
-function confirmBatchDelete() {
-  const n = selected.value.size
-  // 必须用 ref：对话框内容是渲染函数，普通对象无响应式，勾选状态不会回显
-  const checked = ref(false)
-  dialog.warning({
-    title: '批量删除',
-    content: () => h('div', null, [
-      h('p', { style: 'margin-bottom:8px' }, `确定要删除选中的 ${n} 个对象吗？删除后无法撤销！`),
-      h(NCheckbox, {
-        checked: checked.value,
-        'onUpdate:checked': v => { checked.value = v },
-      }, { default: () => '同时删除本地图片文件' }),
-    ]),
-    positiveText: '确认删除',
-    negativeText: '取消',
-    onPositiveClick: () => runBatchDelete(checked.value),
-  })
-}
-
-async function runBatchDelete(deleteFiles) {
-  const objs = shown.value.filter(o => selected.value.has(o.id))
-  let ok = 0, fail = 0
-  const warns = []
-  store.deleting++
-  try {
-    for (const o of objs) {
-      try {
-        const res = await api.deleteObject(o.id, deleteFiles)
-        if (res?.warnings?.length) warns.push(...res.warnings)
-        ok++
-      } catch { fail++ }
-    }
-  } finally {
-    store.deleting--
-  }
-  if (fail) message.warning(`已删除 ${ok} 个，失败 ${fail} 个`)
-  else message.success(`已删除 ${ok} 个`)
-  if (warns.length) {
-    const head = warns.slice(0, 3).join('；')
-    message.warning(warns.length > 3 ? `${head} 等 ${warns.length} 条提示` : head)
-  }
-  exitSelect()
-  silentReload()
-}
-
-// Esc 退出多选
-function onKey(e) {
-  if (e.key === 'Escape' && selectMode.value && !batchShow.value) exitSelect()
-}
 let shelfObserver = null
 onMounted(() => {
-  window.addEventListener('keydown', onKey)
   if (typeof IntersectionObserver !== 'undefined' && sentinelEl.value) {
     shelfObserver = new IntersectionObserver(entries => {
       if (entries.some(e => e.isIntersecting) && renderCount.value < shown.value.length) {
@@ -562,7 +514,6 @@ onMounted(() => {
   }
 })
 onUnmounted(() => {
-  window.removeEventListener('keydown', onKey)
   shelfObserver?.disconnect()
   shelfObserver = null
   for (const t of animTimers) clearTimeout(t)

@@ -26,10 +26,13 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
 
       # 前端产物是 Tauri 构建的输入（tauri.conf.json frontendDist）
-      - name: Build frontend
+      - name: Build & test frontend
         working-directory: frontend
         run: |
           npm ci
+          npm test
+          npm run lint
+          npm run typecheck
           npm run build
 
       - name: Clippy (deny warnings)

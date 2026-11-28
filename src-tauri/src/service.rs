@@ -19,7 +19,10 @@ use crate::file_ops::{
     sniff_image_file, validate_windows_path_name,
 };
 use crate::thumbnail::{clear_cached_thumbs, get_thumb_cache_dir};
-use crate::library_manager::normalize_path;
+use crate::path_utils::{
+    is_relative_to, normalize_lexical_key, normalize_path, resolve_stored_path, strip_win_verbatim,
+    to_stored_rel_path,
+};
 
 /// 封面导入单文件大小上限（64 MB），防 OOM
 const MAX_COVER_BYTES: u64 = 64 * 1024 * 1024;
@@ -191,10 +194,7 @@ impl LibraryService {
             Ok(guard) => guard,
             Err(poisoned) => {
                 let guard = poisoned.into_inner();
-                if !guard.conn.is_autocommit() {
-                    log::error!("检测到 DB 毒锁内存在未提交事务，强制执行 ROLLBACK");
-                    let _ = guard.conn.execute_batch("ROLLBACK");
-                }
+                guard.rollback_if_in_tx();
                 guard
             }
         }
@@ -244,7 +244,7 @@ impl LibraryService {
             self.ensure_not_migrating()?;
         }
         let stored_val = if key == "storage_root" {
-            crate::library_manager::strip_win_verbatim(value).into_owned()
+            strip_win_verbatim(value).into_owned()
         } else {
             value.to_string()
         };
@@ -258,17 +258,17 @@ impl LibraryService {
     fn resolve_assembled(&self, mut obj: AssembledObject, root: Option<&str>) -> AssembledObject {
         if let Some(sp) = &obj.storage_path {
             if !sp.trim().is_empty() {
-                obj.storage_path = Some(crate::library_manager::resolve_stored_path(sp, root));
+                obj.storage_path = Some(resolve_stored_path(sp, root));
             }
         }
         if let Some(cov) = &obj.cover_image {
             if !cov.trim().is_empty() {
-                obj.cover_image = Some(crate::library_manager::resolve_stored_path(cov, root));
+                obj.cover_image = Some(resolve_stored_path(cov, root));
             }
         }
         if let Some(first) = &obj.first_image {
             if !first.trim().is_empty() {
-                obj.first_image = Some(crate::library_manager::resolve_stored_path(first, root));
+                obj.first_image = Some(resolve_stored_path(first, root));
             }
         }
         obj
@@ -282,7 +282,7 @@ impl LibraryService {
     }
 
     fn resolve_image(&self, mut img: ImageRow, root: Option<&str>) -> ImageRow {
-        img.filepath = crate::library_manager::resolve_stored_path(&img.filepath, root);
+        img.filepath = resolve_stored_path(&img.filepath, root);
         img
     }
 
@@ -357,11 +357,11 @@ impl LibraryService {
             info.cover_image = info
                 .cover_image
                 .filter(|s| !s.trim().is_empty())
-                .map(|s| crate::library_manager::resolve_stored_path(&s, root.as_deref()));
+                .map(|s| resolve_stored_path(&s, root.as_deref()));
             info.first_image = info
                 .first_image
                 .filter(|s| !s.trim().is_empty())
-                .map(|s| crate::library_manager::resolve_stored_path(&s, root.as_deref()));
+                .map(|s| resolve_stored_path(&s, root.as_deref()));
             info
         }))
     }
@@ -434,10 +434,10 @@ impl LibraryService {
         {
             let db = self.lock_db();
             for p in db.get_all_cover_paths()? {
-                keep.push(crate::library_manager::resolve_stored_path(&p, Some(&root)));
+                keep.push(resolve_stored_path(&p, Some(&root)));
             }
             for p in db.get_all_image_filepaths()? {
-                keep.push(crate::library_manager::resolve_stored_path(&p, Some(&root)));
+                keep.push(resolve_stored_path(&p, Some(&root)));
             }
         }
         let cache_dir = get_thumb_cache_dir(&root);
@@ -469,7 +469,7 @@ impl LibraryService {
                         .storage_path
                         .as_deref()
                         .filter(|s| !s.trim().is_empty())
-                        .map(|s| crate::library_manager::resolve_stored_path(s, Some(&root)));
+                        .map(|s| resolve_stored_path(s, Some(&root)));
                     let imgs = img_map
                         .remove(&o.id)
                         .unwrap_or_default()
@@ -477,7 +477,7 @@ impl LibraryService {
                         .map(|i| {
                             (
                                 i.filename,
-                                crate::library_manager::resolve_stored_path(&i.filepath, Some(&root)),
+                                resolve_stored_path(&i.filepath, Some(&root)),
                             )
                         })
                         .collect();
@@ -604,7 +604,7 @@ impl LibraryService {
                     .map(|i| {
                         (
                             i.id,
-                            crate::library_manager::resolve_stored_path(&i.filepath, root.as_deref()),
+                            resolve_stored_path(&i.filepath, root.as_deref()),
                         )
                     })
                     .collect()
@@ -631,7 +631,7 @@ impl LibraryService {
                 db.get_object_opt(obj_id)?
                     .and_then(|o| o.storage_path)
                     .filter(|s| !s.trim().is_empty())
-                    .map(|s| crate::library_manager::resolve_stored_path(&s, root.as_deref()))
+                    .map(|s| resolve_stored_path(&s, root.as_deref()))
             };
             let Some(sp) = sp else {
                 continue;
@@ -641,11 +641,7 @@ impl LibraryService {
             }
             let listed = collect_images(&sp)?;
             let db = self.lock_db();
-            let tx = db
-                .conn
-                .unchecked_transaction()
-                .map_err(|e| format!("开启补登记事务失败: {e}"))?;
-            let inner: Result<usize, String> = (|| {
+            let added = db.transaction(|db| {
                 let registered_names: std::collections::HashSet<String> = db
                     .get_images(obj_id)?
                     .into_iter()
@@ -662,7 +658,7 @@ impl LibraryService {
                         continue;
                     }
                     let stored_fp = match root.as_deref() {
-                        Some(r) => crate::library_manager::to_stored_rel_path(p, r),
+                        Some(r) => to_stored_rel_path(p, r),
                         None => p.clone(),
                     };
                     db.add_image(&new_uuid(), obj_id, &fname, &stored_fp, next_order)?;
@@ -670,17 +666,8 @@ impl LibraryService {
                     added += 1;
                 }
                 Ok(added)
-            })();
-            match inner {
-                Ok(added) => {
-                    tx.commit().map_err(|e| format!("提交补登记事务失败: {e}"))?;
-                    registered += added;
-                }
-                Err(e) => {
-                    let _ = tx.rollback();
-                    return Err(e);
-                }
-            }
+            })?;
+            registered += added;
         }
 
         // ③ 删除已无有效图片的对象（锁内取快照 → 锁外复查磁盘 → 确认空后再删记录）
@@ -694,12 +681,12 @@ impl LibraryService {
                             .storage_path
                             .as_deref()
                             .filter(|s| !s.trim().is_empty())
-                            .map(|s| crate::library_manager::resolve_stored_path(s, root.as_deref()))
+                            .map(|s| resolve_stored_path(s, root.as_deref()))
                             .unwrap_or_default();
                         let paths = db
                             .get_images(obj_id)?
                             .into_iter()
-                            .map(|i| crate::library_manager::resolve_stored_path(&i.filepath, root.as_deref()))
+                            .map(|i| resolve_stored_path(&i.filepath, root.as_deref()))
                             .collect();
                         Some((sp, paths))
                     }
@@ -786,47 +773,42 @@ impl LibraryService {
         let storage_root = db
             .get_config("storage_root")?
             .filter(|s| !s.trim().is_empty())
-            .map(|s| crate::library_manager::strip_win_verbatim(&s).into_owned());
+            .map(|s| strip_win_verbatim(&s).into_owned());
         let resolved_cover = if let Some(cover) = patch.cover_image.as_deref() {
             let sp_raw = obj
                 .storage_path
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .ok_or("对象缺少存储目录，无法校验封面路径".to_string())?;
-            let sp = crate::library_manager::resolve_stored_path(sp_raw, storage_root.as_deref());
-            let cover_phys =
-                crate::library_manager::resolve_stored_path(cover, storage_root.as_deref());
+            let sp = resolve_stored_path(sp_raw, storage_root.as_deref());
+            let cover_phys = resolve_stored_path(cover, storage_root.as_deref());
             if !Path::new(&cover_phys).is_file() || !is_supported_image(&cover_phys) {
                 return Err("封面必须是受支持的图片文件".to_string());
             }
-            if !crate::library_manager::is_relative_to(&cover_phys, &sp) {
+            if !is_relative_to(&cover_phys, &sp) {
                 return Err("封面路径必须位于当前对象存储目录之内".to_string());
             }
             if let Some(root) = storage_root.as_deref() {
-                if !crate::library_manager::is_relative_to(&cover_phys, root) {
+                if !is_relative_to(&cover_phys, root) {
                     return Err("封面路径超出图库根目录".to_string());
                 }
             }
             let stored = match storage_root.as_deref() {
-                Some(r) => crate::library_manager::to_stored_rel_path(&cover_phys, r),
+                Some(r) => to_stored_rel_path(&cover_phys, r),
                 None => cover_phys,
             };
             Some(stored)
         } else {
             None
         };
-        let tx = db
-            .conn
-            .unchecked_transaction()
-            .map_err(|e| format!("开启事务失败: {e}"))?;
-        let result: Result<(), String> = (|| {
+        db.transaction(|db| {
             if patch.series_name.is_some() || patch.volume.is_some() {
                 let series_name = patch.series_name.clone().unwrap_or(obj.series_name.clone());
                 let volume = patch.volume.unwrap_or(obj.volume);
-                Self::apply_series(&db, obj_id, series_name.as_deref(), volume)?;
+                Self::apply_series(db, obj_id, series_name.as_deref(), volume)?;
             }
             if let Some(name) = patch.name.as_deref() {
-                Self::apply_rename(&db, obj_id, name)?;
+                Self::apply_rename(db, obj_id, name)?;
             }
             if let Some(tags) = patch.tags.as_ref() {
                 // 用不自开事务的版本：外层已开启事务，set_tags 会因嵌套而失败
@@ -836,14 +818,7 @@ impl LibraryService {
                 db.update_object_cover(obj_id, stored_cover)?;
             }
             Ok(())
-        })();
-        match result {
-            Ok(()) => tx.commit().map_err(|e| format!("提交事务失败: {e}")),
-            Err(e) => {
-                let _ = tx.rollback();
-                Err(e)
-            }
-        }
+        })
     }
 
     /// 从用户选定的外部或本地图片设置封面：校验扩展名/魔数/大小上限后复制到对象目录为 `.cover_<id>.<ext>`，
@@ -883,24 +858,24 @@ impl LibraryService {
                 .get_config("storage_root")
                 .map_err(AppError::database)?
                 .filter(|s| !s.trim().is_empty())
-                .map(|s| crate::library_manager::strip_win_verbatim(&s).into_owned())
+                .map(|s| strip_win_verbatim(&s).into_owned())
                 .ok_or_else(|| AppError::validation("图库未配置"))?;
             let sp_raw = obj
                 .storage_path
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| AppError::not_found("该对象没有存储目录"))?;
-            let sp = crate::library_manager::resolve_stored_path(sp_raw, Some(&root));
+            let sp = resolve_stored_path(sp_raw, Some(&root));
             if !Path::new(&sp).is_dir() {
                 return Err(AppError::not_found(format!("对象存储目录不存在：{sp}")));
             }
-            if !crate::library_manager::is_relative_to(&sp, &root) {
+            if !is_relative_to(&sp, &root) {
                 return Err(AppError::permission_denied("对象存储目录超出图库根目录"));
             }
             let old_cover = obj
                 .cover_image
                 .filter(|s| !s.trim().is_empty())
-                .map(|c| crate::library_manager::resolve_stored_path(&c, Some(&root)));
+                .map(|c| resolve_stored_path(&c, Some(&root)));
             (sp, root, old_cover)
         };
 
@@ -908,7 +883,7 @@ impl LibraryService {
         let dest = Path::new(&sp).join(format!(".cover_{short_id}.{ext}"));
         fs::copy(src, &dest).map_err(|e| AppError::io(format!("复制封面文件失败: {e}")))?;
         let dest_str = dest.to_string_lossy().to_string();
-        let stored_cover = crate::library_manager::to_stored_rel_path(&dest_str, &root);
+        let stored_cover = to_stored_rel_path(&dest_str, &root);
 
         {
             let db = self.lock_db();
@@ -928,7 +903,7 @@ impl LibraryService {
                 .unwrap_or(false);
             if old != dest_str
                 && old_is_managed_cover
-                && crate::library_manager::is_relative_to(&old, &sp)
+                && is_relative_to(&old, &sp)
             {
                 let _ = fs::remove_file(&old);
             }
@@ -959,7 +934,7 @@ impl LibraryService {
         for r in &mut rows {
             if let Some(cov) = &r.first_cover {
                 if !cov.trim().is_empty() {
-                    r.first_cover = Some(crate::library_manager::resolve_stored_path(cov, root.as_deref()));
+                    r.first_cover = Some(resolve_stored_path(cov, root.as_deref()));
                 }
             }
         }
@@ -1034,50 +1009,31 @@ impl LibraryService {
         storage_root: Option<&str>,
         exclude_id: Option<&str>,
     ) -> bool {
-        let resolved_target = crate::library_manager::resolve_stored_path(path, storage_root);
-        let target_key = crate::library_manager::normalize_lexical_key(&resolved_target);
+        let resolved_target = resolve_stored_path(path, storage_root);
+        let target_key = normalize_lexical_key(&resolved_target);
         let target_rel = storage_root
             .map(str::trim)
             .filter(|r| !r.is_empty())
-            .map(|r| crate::library_manager::to_stored_rel_path(&resolved_target, r));
+            .map(|r| to_stored_rel_path(&resolved_target, r));
 
         if let Some(rel) = target_rel.as_deref() {
-            if let Ok(mut stmt) = db
-                .conn
-                .prepare("SELECT id FROM objects WHERE LOWER(storage_path) = LOWER(?1)")
-            {
-                if let Ok(rows) = stmt.query_map([rel], |r| r.get::<_, String>(0)) {
-                    for oid in rows.flatten() {
-                        if exclude_id.is_none() || exclude_id != Some(oid.as_str()) {
-                            return true;
-                        }
-                    }
+            if let Ok(ids) = db.storage_path_ids_ci(rel) {
+                if ids
+                    .iter()
+                    .any(|oid| exclude_id.is_none() || exclude_id != Some(oid.as_str()))
+                {
+                    return true;
                 }
             }
         }
 
-        let mut stmt = match db.conn.prepare(
-            "SELECT id, storage_path FROM objects WHERE storage_path IS NOT NULL AND storage_path != ''",
-        ) {
-            Ok(s) => s,
-            Err(_) => return false,
-        };
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                ))
-            })
-            .ok();
-        if let Some(rows) = rows {
-            for r in rows.flatten() {
-                let (oid, sp) = r;
+        if let Ok(rows) = db.list_object_storage_paths() {
+            for (oid, sp) in rows {
                 if exclude_id == Some(oid.as_str()) {
                     continue;
                 }
-                let sp_phys = crate::library_manager::resolve_stored_path(&sp, storage_root);
-                if crate::library_manager::normalize_lexical_key(&sp_phys) == target_key {
+                let sp_phys = resolve_stored_path(&sp, storage_root);
+                if normalize_lexical_key(&sp_phys) == target_key {
                     return true;
                 }
             }
@@ -1103,26 +1059,24 @@ impl LibraryService {
 
             // 严格 Fail-Closed 读取权威 storage_root，不回退到 sp.parent()
             let root = match storage_root {
-                Some(r) if !r.trim().is_empty() => {
-                    Some(crate::library_manager::strip_win_verbatim(r).into_owned())
-                }
+                Some(r) if !r.trim().is_empty() => Some(strip_win_verbatim(r).into_owned()),
                 _ => db
                     .get_config("storage_root")?
                     .filter(|s| !s.trim().is_empty())
-                    .map(|s| crate::library_manager::strip_win_verbatim(&s).into_owned()),
+                    .map(|s| strip_win_verbatim(&s).into_owned()),
             };
 
             let thumb_cleanup = if let (Some(obj), Some(root)) = (&obj, &root) {
                 let cache_dir = get_thumb_cache_dir(root);
                 let mut paths: Vec<String> = Vec::new();
                 if let Some(cover) = &obj.cover_image {
-                    paths.push(crate::library_manager::resolve_stored_path(cover, Some(root)));
+                    paths.push(resolve_stored_path(cover, Some(root)));
                 }
                 if let Ok(images) = db.get_images(obj_id) {
                     paths.extend(
                         images
                             .iter()
-                            .map(|i| crate::library_manager::resolve_stored_path(&i.filepath, Some(root))),
+                            .map(|i| resolve_stored_path(&i.filepath, Some(root))),
                     );
                 }
                 Some((cache_dir, paths))
@@ -1141,11 +1095,10 @@ impl LibraryService {
                     .and_then(|o| o.storage_path.as_deref())
                     .filter(|s| !s.trim().is_empty())
                     .map(|sp_stored| {
-                        let sp_phys =
-                            crate::library_manager::resolve_stored_path(sp_stored, root.as_deref());
+                        let sp_phys = resolve_stored_path(sp_stored, root.as_deref());
                         let inside_root = root
                             .as_deref()
-                            .map(|r| crate::library_manager::is_relative_to(&sp_phys, r))
+                            .map(|r| is_relative_to(&sp_phys, r))
                             .unwrap_or(false);
                         let shared = if inside_root {
                             Self::storage_path_taken(&db, &sp_phys, root.as_deref(), None)
@@ -1212,7 +1165,7 @@ impl LibraryService {
         _obj_name: &str,
         storage_root: &str,
     ) -> Result<String, String> {
-        let clean_root = crate::library_manager::strip_win_verbatim(storage_root);
+        let clean_root = strip_win_verbatim(storage_root);
         let obj = db
             .get_object_opt(obj_id)?
             .ok_or_else(|| format!("对象不存在：{obj_id}"))?;
@@ -1223,8 +1176,7 @@ impl LibraryService {
             .unwrap_or_default();
 
         if !storage_path_stored.is_empty() {
-            let resolved =
-                crate::library_manager::resolve_stored_path(&storage_path_stored, Some(&clean_root));
+            let resolved = resolve_stored_path(&storage_path_stored, Some(&clean_root));
             if Path::new(&resolved).is_dir() {
                 return Ok(resolved);
             }
@@ -1242,7 +1194,7 @@ impl LibraryService {
             return Err(format!("存储目录已被其他对象占用，无法重建：{rebuilt}"));
         }
         fs::create_dir_all(&rebuilt).map_err(|e| format!("创建目录失败: {e}"))?;
-        let stored_rebuilt = crate::library_manager::to_stored_rel_path(&rebuilt, &clean_root);
+        let stored_rebuilt = to_stored_rel_path(&rebuilt, &clean_root);
         db.update_object_storage_path(obj_id, &stored_rebuilt)?;
         Ok(rebuilt)
     }
@@ -1271,7 +1223,7 @@ impl LibraryService {
         }
         self.ensure_not_migrating()?;
         let _import_guard = ActiveCountGuard::enter(&self.active_imports);
-        let clean_root = crate::library_manager::strip_win_verbatim(storage_root).into_owned();
+        let clean_root = strip_win_verbatim(storage_root).into_owned();
 
         let mut created_object = false;
         let mut created_dir = false;
@@ -1308,7 +1260,7 @@ impl LibraryService {
                 fs::create_dir_all(&dir)
                     .map_err(|e| format!("创建存储目录失败: {e}"))?;
 
-                let stored_dir = crate::library_manager::to_stored_rel_path(&dir, &clean_root);
+                let stored_dir = to_stored_rel_path(&dir, &clean_root);
                 if !db.create_object(obj_id, "directory", name, source_dir, &stored_dir)? {
                     // ID 冲突：目录是我们刚建的，直接清理并复位标记
                     if created_dir {
@@ -1375,33 +1327,33 @@ impl LibraryService {
 
             // ── ③ 短锁：事务性入库（写入相对路径）+ 封面 ──
             let db = self.lock_db();
-            let tx = db.conn.unchecked_transaction().map_err(|e| e.to_string())?;
-            let sort_start = db.next_sort_order(obj_id)?;
-            for (i, (filename, dest)) in rows.iter().enumerate() {
-                let img_id = new_uuid();
-                let stored_fp = crate::library_manager::to_stored_rel_path(dest, &clean_root);
-                db.add_image(&img_id, obj_id, filename, &stored_fp, sort_start + i as i64)?;
-                created_images.push((img_id, dest.clone()));
-            }
+            db.transaction(|db| {
+                let sort_start = db.next_sort_order(obj_id)?;
+                for (i, (filename, dest)) in rows.iter().enumerate() {
+                    let img_id = new_uuid();
+                    let stored_fp = to_stored_rel_path(dest, &clean_root);
+                    db.add_image(&img_id, obj_id, filename, &stored_fp, sort_start + i as i64)?;
+                    created_images.push((img_id, dest.clone()));
+                }
 
-            // 新建对象默认用第一张图作为封面；若导入了 .thumb 文件则优先用它
-            if is_new {
-                let images = db.get_images(obj_id)?;
-                let obj = db.get_object_opt(obj_id)?;
-                if let (Some(first_img), Some(obj)) = (images.first(), obj) {
-                    if obj.cover_image.is_none() {
-                        let first_phys = crate::library_manager::resolve_stored_path(
-                            &first_img.filepath,
-                            Some(&clean_root),
-                        );
-                        let cover_phys = thumb_cover_file.as_deref().unwrap_or(&first_phys);
-                        let stored_cover =
-                            crate::library_manager::to_stored_rel_path(cover_phys, &clean_root);
-                        db.update_object_cover(obj_id, &stored_cover)?;
+                // 新建对象默认用第一张图作为封面；若导入了 .thumb 文件则优先用它
+                if is_new {
+                    let images = db.get_images(obj_id)?;
+                    let obj = db.get_object_opt(obj_id)?;
+                    if let (Some(first_img), Some(obj)) = (images.first(), obj) {
+                        if obj.cover_image.is_none() {
+                            let first_phys = resolve_stored_path(
+                                &first_img.filepath,
+                                Some(&clean_root),
+                            );
+                            let cover_phys = thumb_cover_file.as_deref().unwrap_or(&first_phys);
+                            let stored_cover = to_stored_rel_path(cover_phys, &clean_root);
+                            db.update_object_cover(obj_id, &stored_cover)?;
+                        }
                     }
                 }
-            }
-            tx.commit().map_err(|e| e.to_string())?;
+                Ok(())
+            })?;
 
             Ok((ok, fail))
         })();
@@ -1467,7 +1419,7 @@ impl LibraryService {
     ) -> Result<(i64, i64), String> {
         self.ensure_not_migrating()?;
         let _import_guard = ActiveCountGuard::enter(&self.active_imports);
-        let clean_root = crate::library_manager::strip_win_verbatim(storage_root).into_owned();
+        let clean_root = strip_win_verbatim(storage_root).into_owned();
         let mut created_images: Vec<(String, String)> = Vec::new();
         let mut copied_files: Vec<String> = Vec::new();
 
@@ -1511,15 +1463,16 @@ impl LibraryService {
 
             // ── 短锁：事务性入库（写入相对路径）──
             let db = self.lock_db();
-            let tx = db.conn.unchecked_transaction().map_err(|e| e.to_string())?;
-            let sort_start = db.next_sort_order(obj_id)?;
-            for (i, (filename, dest)) in rows.iter().enumerate() {
-                let img_id = new_uuid();
-                let stored_fp = crate::library_manager::to_stored_rel_path(dest, &clean_root);
-                db.add_image(&img_id, obj_id, filename, &stored_fp, sort_start + i as i64)?;
-                created_images.push((img_id, dest.clone()));
-            }
-            tx.commit().map_err(|e| e.to_string())?;
+            db.transaction(|db| {
+                let sort_start = db.next_sort_order(obj_id)?;
+                for (i, (filename, dest)) in rows.iter().enumerate() {
+                    let img_id = new_uuid();
+                    let stored_fp = to_stored_rel_path(dest, &clean_root);
+                    db.add_image(&img_id, obj_id, filename, &stored_fp, sort_start + i as i64)?;
+                    created_images.push((img_id, dest.clone()));
+                }
+                Ok(())
+            })?;
             Ok((ok, fail))
         })();
 
@@ -1534,18 +1487,66 @@ impl LibraryService {
 
     // ── 库迁移 ──────────────────────────────────────────────────────────────
 
+    /// 图库迁移编排（三阶段：短锁备份 → 锁外移动目录 → 短锁单事务改库 + 锁外收尾）。
+    /// 具体计划、备份、跨盘移动与回滚原语由 `library_manager` 提供，`service` 负责独占守卫与缓存同步，
+    /// 彻底解除 `service` ↔ `library_manager` 双向依赖。
     pub fn migrate_library(
         &self,
         new_root: &str,
         progress_cb: crate::library_manager::ProgressCb,
     ) -> Result<(usize, Vec<String>), String> {
-        crate::library_manager::migrate_library(self, new_root, progress_cb)
+        let _guard = self.begin_migration()?;
+
+        // ① 短锁：出计划 + WAL checkpoint 备份 .bak
+        let (old_root, new_root, plans, backup_path) = {
+            let db = self.lock_db();
+            crate::library_manager::prepare_and_backup(&db, new_root)?
+        };
+
+        let total_steps = (plans.len() * 2 + 1).max(1);
+        let mut current_step = 0usize;
+        let mut emit = |message: &str| {
+            current_step += 1;
+            if let Some(cb) = progress_cb {
+                cb(current_step, total_steps, message);
+            }
+        };
+
+        let mut warnings = crate::library_manager::collect_outside_root_warnings(&plans);
+
+        // ② 锁外：排空在途协议文件读，再移动目录（支持跨盘 copy+verify）
+        self.wait_protocol_reads_drained(std::time::Duration::from_secs(5));
+        let moved_dirs =
+            crate::library_manager::move_dirs_for_migration(&new_root, &plans, &mut emit)?;
+
+        // ③ 短锁：单事务提交相对路径与新 storage_root（失败则回滚目录）
+        let db_result = {
+            let db = self.lock_db();
+            crate::library_manager::commit_migration_db(&db, &plans, &new_root, &mut emit)
+        };
+        if let Err(e) = db_result {
+            return Err(crate::library_manager::migration_failed(e, &moved_dirs));
+        }
+
+        self.update_cached_storage_root(Some(new_root));
+
+        // 锁外收尾：删除跨盘拷贝模式的旧源目录、旧缩略图缓存与 .bak 备份
+        crate::library_manager::cleanup_copied_sources(&moved_dirs, &mut warnings);
+        emit("迁移完成");
+
+        let old_cache = Path::new(&old_root).join(crate::config::THUMB_CACHE_DIR);
+        if old_cache.is_dir() {
+            let _ = fs::remove_dir_all(&old_cache);
+        }
+        let _ = fs::remove_file(&backup_path);
+
+        Ok((plans.len(), warnings))
     }
 }
 
 // ── 辅助函数 ──────────────────────────────────────────────────────────────────
 
-// normalize_path 统一由 library_manager 提供（路径比较/占用判定必须与迁移用同一套规范化规则）
+// 路径工具统一由 `crate::path_utils` 提供
 
 // ── 单元测试（对标原 Python 版 test_library_service 语义）────────────────────
 #[cfg(test)]
@@ -2074,7 +2075,7 @@ mod tests {
         let new_dir_str = obj.storage_path.clone().unwrap();
         assert!(!new_dir_str.starts_with(r"\\?\"), "不得带 \\\\?\\ 前缀: {new_dir_str}");
         assert!(
-            crate::library_manager::is_relative_to(&new_dir_str, new_root.to_str().unwrap()),
+            is_relative_to(&new_dir_str, new_root.to_str().unwrap()),
             "路径应指向新根: {new_dir_str}"
         );
         let new_dir = PathBuf::from(&new_dir_str);
@@ -2094,7 +2095,7 @@ mod tests {
         assert!(res.is_ok(), "同名目录应自动重命名: {res:?}");
         let obj = svc.get_object(&oid).unwrap().unwrap();
         let new_dir_str = obj.storage_path.clone().unwrap();
-        assert!(crate::library_manager::is_relative_to(&new_dir_str, new_root.to_str().unwrap()));
+        assert!(is_relative_to(&new_dir_str, new_root.to_str().unwrap()));
         let new_dir = PathBuf::from(&new_dir_str);
         assert!(new_dir.join("a.png").is_file());
         assert!(new_root.join("同名目录").join("keep.txt").is_file(), "预置文件不应被破坏");
@@ -2449,7 +2450,7 @@ mod tests {
         let cov1 = obj.cover_image.expect("应写入 cover_image");
         assert!(Path::new(&cov1).is_file());
         assert!(cov1.contains(".cover_"), "应复制到对象目录为 .cover_* 文件: {cov1}");
-        assert!(crate::library_manager::is_relative_to(&cov1, obj.storage_path.as_deref().unwrap()));
+        assert!(is_relative_to(&cov1, obj.storage_path.as_deref().unwrap()));
 
         // 二次换封面：旧 .cover_* 文件应被清理，新封面生效
         svc.set_cover_from_file(&oid, &ext_cover2).unwrap();
@@ -2610,7 +2611,7 @@ mod tests {
         assert!(svc
             .cached_storage_root()
             .as_deref()
-            .map(|p| crate::library_manager::normalize_path(p) == crate::library_manager::normalize_path(&root2.to_string_lossy()))
+            .map(|p| normalize_path(p) == normalize_path(&root2.to_string_lossy()))
             .unwrap_or(false));
     }
 
@@ -2651,8 +2652,8 @@ mod tests {
         let obj = svc2.get_object(&oid).unwrap().unwrap();
         let expected_dir = root2.join("跨盘测试书");
         assert_eq!(
-            crate::library_manager::normalize_lexical_key(obj.storage_path.as_deref().unwrap()),
-            crate::library_manager::normalize_lexical_key(&expected_dir.to_string_lossy())
+            normalize_lexical_key(obj.storage_path.as_deref().unwrap()),
+            normalize_lexical_key(&expected_dir.to_string_lossy())
         );
         assert!(Path::new(obj.cover_image.as_deref().unwrap()).is_file());
         assert!(Path::new(obj.first_image.as_deref().unwrap()).is_file());

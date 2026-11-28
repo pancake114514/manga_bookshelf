@@ -33,19 +33,33 @@ pub fn is_supported_image(filename: &str) -> bool {
 /// 返回数据库路径
 /// Windows: %APPDATA%\MangaShelf\library.db
 /// Linux/Mac: ~/.local/share/MangaShelf/library.db
-/// 可用环境变量 MANGASHELF_DB 覆盖
+/// 可用环境变量 MANGASHELF_DB 覆盖（忽略空/纯空白覆盖值）
 pub fn db_path() -> String {
     if let Ok(custom) = std::env::var("MANGASHELF_DB") {
-        return custom;
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            let p = std::path::PathBuf::from(trimmed);
+            if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            return trimmed.to_string();
+        }
     }
-    let base = if cfg!(target_os = "windows") {
+    let base: std::path::PathBuf = if cfg!(target_os = "windows") {
         std::env::var("APPDATA")
-            .unwrap_or_else(|_| std::env::var("USERPROFILE").unwrap_or_else(|_| ".".to_string()))
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("USERPROFILE").ok().filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| ".".to_string())
+            .into()
     } else {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        format!("{home}/.local/share")
+        let home = std::env::var("HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| ".".to_string());
+        std::path::PathBuf::from(home).join(".local").join("share")
     };
-    let dir = format!("{base}/MangaShelf");
+    let dir = base.join("MangaShelf");
     let _ = std::fs::create_dir_all(&dir);
-    format!("{dir}/library.db")
+    dir.join("library.db").to_string_lossy().to_string()
 }

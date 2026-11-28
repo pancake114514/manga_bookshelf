@@ -103,18 +103,20 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { NButton, NButtonGroup, NSpin, NPopover, NInput, useMessage } from 'naive-ui'
 import { api, win } from '../api'
 import { store } from '../store'
 import { barMouseDown, fullscreen as winFullscreen } from '../windowState'
+import { useReaderBookmarks } from '../composables/useReaderBookmarks'
+import { useReaderViewport, ZOOMS } from '../composables/useReaderViewport'
+import { useHotkey } from '../composables/useHotkeys'
 import { IconBack, IconMaximize, IconDoublePage, IconBookmark, IconEdit, IconTrash } from './icons'
 import WindowControls from './WindowControls.vue'
 
-const ZOOMS = ['fit', 'width', 'original']
 const CFG_DOUBLE = 'ui_reader_double'
-const CFG_ZOOM = 'ui_reader_zoom'
 const CFG_DIR = 'ui_reader_direction'
+const CFG_ZOOM = 'ui_reader_zoom'
 
 const message = useMessage()
 const reader = store.reader
@@ -122,14 +124,6 @@ const index = ref(Math.max(0, Math.min(reader.index, reader.images.length - 1)))
 const dragging = ref(false)
 const barEl = ref(null)
 const double = ref(false)
-const zoom = ref('fit')
-// 自由缩放（Ctrl+滚轮进入）：zoom === 'free' 时生效，基于原图自然宽的百分比
-const zoomPct = ref(100)
-const naturalW = ref(0)   // 单页模式的原图自然宽
-const naturalLW = ref(0)  // 双页左图自然宽
-const naturalRW = ref(0)  // 双页右图自然宽
-const stageEl = ref(null)
-const isPanning = ref(false)
 const rtl = ref(true)
 const chromeVisible = ref(true)
 const fullscreen = winFullscreen
@@ -245,103 +239,53 @@ function preload(i) {
   }, 120)
 }
 
-// ── 书签 ──
-// 进入阅读器加载当前对象书签（page_idx 升序），离开时清理
-const bookmarks = ref([])
-const editingId = ref(null)
-const editNote = ref('')
-let bmBusy = false
-
-function syncDirectoryBookmarks() {
-  if (store.directory?.obj?.id === reader.obj.id) {
-    store.directoryBookmarks = [...bookmarks.value]
-  }
-}
-
-async function loadBookmarks() {
-  try {
-    const list = await api.bookmarks(reader.obj.id)
-    if (unmounted) return
-    bookmarks.value = list
-    syncDirectoryBookmarks()
-  } catch {
-    if (!unmounted) bookmarks.value = []
-  }
-}
-
-function visibleBookmarkPages() {
-  const i = index.value
-  return double.value && i > 0 && i + 1 < total ? [i, i + 1] : [i]
-}
-
-// 当前屏（含双页对开两页）是否已藏书签
-const currentBookmark = computed(() => {
-  const pages = visibleBookmarkPages()
-  return bookmarks.value.find(b => pages.includes(b.page_idx))
+// ── 书签与视口/缩放交互（composable 拆层） ──
+const {
+  bookmarks,
+  editingId,
+  editNote,
+  currentBookmark,
+  loadBookmarks,
+  toggleBookmark,
+  tickStyle,
+  startEdit,
+  cancelEdit,
+  saveEdit,
+  removeBm,
+} = useReaderBookmarks({
+  reader,
+  index,
+  double,
+  rtl,
+  total,
+  message,
+  isUnmounted: () => unmounted,
 })
 
-async function toggleBookmark() {
-  if (bmBusy) return
-  bmBusy = true
-  try {
-    const existing = currentBookmark.value
-    if (existing) {
-      await api.removeBookmark(existing.id)
-      bookmarks.value = bookmarks.value.filter(b => b.id !== existing.id)
-      syncDirectoryBookmarks()
-    } else {
-      const row = await api.addBookmark({
-        obj_id: reader.obj.id, page_idx: index.value, note: null,
-      })
-      const nextList = bookmarks.value.filter(b => b.page_idx !== row.page_idx)
-      nextList.push(row)
-      bookmarks.value = nextList.sort((a, b) => a.page_idx - b.page_idx)
-      syncDirectoryBookmarks()
-    }
-  } catch (e) {
-    message.error(`操作书签失败：${e?.message || e}`)
-  } finally {
-    bmBusy = false
-  }
-}
-
-// 进度条书签刻度：定位公式与 knob 一致（两侧内缩 20px）
-function tickStyle(p) {
-  const pos = total > 1 ? (p / (total - 1)) * 100 : 0
-  return {
-    [rtl.value ? 'right' : 'left']: `calc(20px + (100% - 40px) * ${pos / 100})`,
-    transform: rtl.value ? 'translateX(50%)' : 'translateX(-50%)',
-  }
-}
-
-// 书签备注行内编辑（利用 add_bookmark 幂等覆盖同页备注）
-function startEdit(b) {
-  editingId.value = b.id
-  editNote.value = b.note || ''
-}
-function cancelEdit() {
-  editingId.value = null
-  editNote.value = ''
-}
-async function saveEdit(b) {
-  try {
-    const row = await api.addBookmark({
-      obj_id: reader.obj.id, page_idx: b.page_idx,
-      note: editNote.value.trim() || null,
-    })
-    bookmarks.value = bookmarks.value.map(x => x.page_idx === row.page_idx ? row : x)
-    syncDirectoryBookmarks()
-  } catch (e) { message.error(`保存备注失败：${e?.message || e}`) }
-  editingId.value = null
-  editNote.value = ''
-}
-async function removeBm(b) {
-  try {
-    await api.removeBookmark(b.id)
-    bookmarks.value = bookmarks.value.filter(x => x.id !== b.id)
-    syncDirectoryBookmarks()
-  } catch (e) { message.error(`删除书签失败：${e?.message || e}`) }
-}
+const {
+  zoom,
+  zoomPct,
+  stageEl,
+  isPanning,
+  freeStyle,
+  freeStyleLeft,
+  freeStyleRight,
+  setZoom,
+  onStagePointerDown,
+  onStagePointerMove,
+  onStagePointerUp,
+  onStagePointerCancel,
+  onStageDblClick,
+  onWheel,
+  applySingleNaturalWidth,
+  applySpreadNaturalWidths,
+} = useReaderViewport({
+  double,
+  rtl,
+  next,
+  prev,
+  onZoomTouched: () => { touchedZoom = true },
+})
 
 function loadSingle(v) {
   const g = ++singleGen
@@ -351,13 +295,13 @@ function loadSingle(v) {
   im.onload = () => {
     if (g !== singleGen || double.value) return
     shownSingle.value = v
-    naturalW.value = im.naturalWidth || 0
+    applySingleNaturalWidth(im.naturalWidth || 0)
     loadError.value = false
   }
   im.onerror = () => {
     if (g !== singleGen || double.value) return
     shownSingle.value = ''
-    naturalW.value = 0
+    applySingleNaturalWidth(0)
     loadError.value = true
   }
   im.src = v
@@ -381,10 +325,7 @@ function loadSpread(l, r) {
     const failed = (l && !lr.ok) || (r && !rr.ok)
     shownLeft.value = lr.ok ? l : ''
     shownRight.value = rr.ok ? r : ''
-    naturalLW.value = lr.w
-    naturalRW.value = rr.w
-    // 主位（随阅读方向）图片的自然宽作为单页切换时的回退基准
-    naturalW.value = (rtl.value ? rr.w : lr.w) || lr.w || rr.w || 0
+    applySpreadNaturalWidths(lr.w, rr.w)
     loadError.value = Boolean(failed)
   })
 }
@@ -394,19 +335,16 @@ function retryPage() {
   else loadSingle(current.value?.image_url)
 }
 
-// 单页：仅在单页模式触发异步解码切换，旧图保持显示
 watch(() => current.value?.image_url, v => {
   if (double.value) return
   loadSingle(v)
 }, { immediate: true })
 
-// 双页：仅在双页模式触发，两页都就绪才整屏切换，避免半屏先跳
 watch([spreadLeft, spreadRight], ([l, r]) => {
   if (!double.value) return
   loadSpread(l, r)
 }, { immediate: true })
 
-// 切换双页时按对开基页对齐，并主动加载新模式画面（第 0 页对开 URL 未变时也需触发）
 watch(double, v => {
   index.value = align(index.value)
   if (v) loadSpread(spreadLeft.value, spreadRight.value)
@@ -424,95 +362,6 @@ function setDir(v) {
   touchedDir = true
   rtl.value = v
   api.setConfig(CFG_DIR, v ? 'rtl' : 'ltr').catch(() => {})
-}
-function setZoom(z) {
-  if (!ZOOMS.includes(z)) return
-  touchedZoom = true
-  zoom.value = z
-  api.setConfig(CFG_ZOOM, z).catch(() => {})
-}
-
-// ── 自由缩放（Ctrl+滚轮）与拖拽平移 ──
-// 自由模式的图片宽度 = 原图自然宽 × zoomPct%，stage 溢出滚动 + 指针拖拽平移
-function freeWidth(natural, pct) {
-  return natural ? { width: `${Math.round((natural * pct) / 100)}px` } : undefined
-}
-// 双页时左、右两图各有自己的自然宽：共用同一个基准会把副页拉伸变形
-const freeStyle = computed(() => (zoom.value === 'free' ? freeWidth(naturalW.value, zoomPct.value) : undefined))
-const freeStyleLeft = computed(() => (zoom.value === 'free' ? freeWidth(naturalLW.value, zoomPct.value) : undefined))
-const freeStyleRight = computed(() => (zoom.value === 'free' ? freeWidth(naturalRW.value, zoomPct.value) : undefined))
-
-function clampPct(p) { return Math.max(20, Math.min(800, p)) }
-
-async function ctrlZoom(e) {
-  e.preventDefault()
-  const stage = stageEl.value
-  if (!stage) return
-  const rect = stage.getBoundingClientRect()
-  const cx = e.clientX - rect.left
-  const cy = e.clientY - rect.top
-  // 光标锚点：保持光标处的内容点缩放前后位置不变
-  const anchor = {
-    x: (stage.scrollLeft + cx) / Math.max(1, stage.scrollWidth),
-    y: (stage.scrollTop + cy) / Math.max(1, stage.scrollHeight),
-  }
-  if (zoom.value !== 'free') {
-    // 以当前显示尺寸为基准进入自由模式，画面无跳变
-    const img = stage.querySelector('img')
-    // 直接问 DOM 要自然宽：双页时第一张图可能是副页，用主位基准会算错进入倍率
-    const base = img && img.naturalWidth ? (img.clientWidth / img.naturalWidth) * 100 : 100
-    touchedZoom = true
-    zoom.value = 'free'
-    zoomPct.value = clampPct(Math.round(base))
-  }
-  zoomPct.value = clampPct(zoomPct.value + (e.deltaY < 0 ? 10 : -10))
-  await nextTick()
-  stage.scrollLeft = anchor.x * stage.scrollWidth - cx
-  stage.scrollTop = anchor.y * stage.scrollHeight - cy
-}
-
-// ── 舞台指针交互：拖拽平移（自由模式）与点击翻页共存 ──
-// 位移超过 4px 视为拖拽（不翻页）；自由模式下按住拖动滚动条实现平移
-let panState = null   // { x, y, sl, st, moved }
-function onStagePointerDown(e) {
-  if (e.button !== 0) return
-  const stage = stageEl.value
-  if (!stage) return
-  panState = { x: e.clientX, y: e.clientY, sl: stage.scrollLeft, st: stage.scrollTop, moved: false }
-  if (zoom.value === 'free') {
-    stage.setPointerCapture(e.pointerId)
-    isPanning.value = true
-  }
-}
-function onStagePointerMove(e) {
-  if (!panState) return
-  const dx = e.clientX - panState.x
-  const dy = e.clientY - panState.y
-  if (!panState.moved && Math.hypot(dx, dy) > 4) panState.moved = true
-  if (zoom.value === 'free' && panState.moved) {
-    const stage = stageEl.value
-    stage.scrollLeft = panState.sl - dx
-    stage.scrollTop = panState.st - dy
-  }
-}
-function onStagePointerUp(e) {
-  if (!panState) return
-  const clicked = !panState.moved
-  panState = null
-  isPanning.value = false
-  if (!clicked || zoom.value === 'free') return
-  // 原点击翻页逻辑：阅读前进侧（RTL 左 1/3，LTR 右 1/3）
-  const r = e.currentTarget.getBoundingClientRect()
-  const x = e.clientX - r.left
-  if (x < r.width / 3) (rtl.value ? next() : prev())
-  else if (x > (2 * r.width) / 3) (rtl.value ? prev() : next())
-}
-function onStagePointerCancel() {
-  panState = null
-  isPanning.value = false
-}
-function onStageDblClick() {
-  if (zoom.value === 'free') setZoom('fit')
 }
 
 // 工具栏自动隐藏：鼠标静止 2.2s 后淡出（悬停栏位或展开书签弹层时暂停）
@@ -536,57 +385,40 @@ function pokeChrome() {
   hideTimer = setTimeout(() => { chromeVisible.value = false }, 2200)
 }
 
-// 滚轮翻页冷却：高分辨率滚轮/触摸板一格会连发多个 wheel 事件，防止一次滚动翻多页
-let lastWheelNav = 0
-function onWheel(e) {
-  if (e.ctrlKey) return ctrlZoom(e)   // Ctrl+滚轮：自由缩放（各模式通用）
-  if (zoom.value !== 'fit') return       // 滚动模式下滚轮用于滚动页面
-  const now = performance.now()
-  if (now - lastWheelNav < 75) return
-  if (e.deltaY !== 0) { lastWheelNav = now; e.deltaY > 0 ? next() : prev(); return }
-  if (e.deltaX === 0) return
-  lastWheelNav = now
-  // 横向滚轮沿阅读前进方向为下一页（RTL 向左，LTR 向右）
-  ;(e.deltaX > 0) !== rtl.value ? next() : prev()
-}
-
-function onKey(e) {
-  // 编辑书签备注时按键不触发阅读器快捷键
-  const tag = e.target?.tagName
-  if (tag === 'INPUT' || tag === 'TEXTAREA') return
+useHotkey((e) => {
   const k = e.key
-  if (k === 'ArrowDown') next()
-  else if (k === 'ArrowUp') prev()
-  else if (k === 'ArrowLeft') (rtl.value ? next() : prev())
-  else if (k === 'ArrowRight') (rtl.value ? prev() : next())
-  else if (k === 'Escape') back()
-  else if (k === 'F11' || k.toLowerCase() === 'f') toggleFullscreen()
-  else if (k.toLowerCase() === 'd') toggleDouble()
-  else if (k.toLowerCase() === 'b') toggleBookmark()
-}
+  if (k === 'ArrowDown') { next(); return true }
+  if (k === 'ArrowUp') { prev(); return true }
+  if (k === 'ArrowLeft') { (rtl.value ? next() : prev()); return true }
+  if (k === 'ArrowRight') { (rtl.value ? prev() : next()); return true }
+  if (k === 'Escape') { back(); return true }
+  if (k === 'F11' || k.toLowerCase() === 'f') { toggleFullscreen(); return true }
+  if (k.toLowerCase() === 'd') { toggleDouble(); return true }
+  if (k.toLowerCase() === 'b') { toggleBookmark(); return true }
+  return false
+}, { priority: 50, allowInModal: false })
+
 onMounted(() => {
-  window.addEventListener('keydown', onKey)
   pokeChrome()
   // 恢复阅读器偏好：若用户已在异步加载前手动切换过偏好，则忽略迟到的配置回填
   api.getConfig(CFG_DOUBLE).then(v => { if (!unmounted && !touchedDouble && v === '1') double.value = true }).catch(() => {})
   api.getConfig(CFG_ZOOM).then(v => { if (!unmounted && !touchedZoom && ZOOMS.includes(v)) zoom.value = v }).catch(() => {})
   api.getConfig(CFG_DIR).then(v => { if (!unmounted && !touchedDir && v === 'ltr') rtl.value = false }).catch(() => {})
-  preload(index.value)   // 进入时预热相邻页
-  loadBookmarks()        // 加载当前对象书签
+  preload(index.value)
+  loadBookmarks()
 })
 onUnmounted(() => {
   unmounted = true
-  window.removeEventListener('keydown', onKey)
   clearTimeout(saveTimer)
   clearTimeout(hideTimer)
   clearTimeout(scrubTimer)
   clearTimeout(preloadTimer)
   winFullscreen.value = false
-  win.exitFullscreen()                                         // 兜底还原全屏
+  win.exitFullscreen()
   if (store.directory?.obj?.id === reader.obj.id) {
     store.directory.obj.last_read_idx = index.value
   }
-  api.lastRead(reader.obj.id, index.value).catch(() => {})   // 退出前兜底落库
+  api.lastRead(reader.obj.id, index.value).catch(() => {})
 })
 
 async function back() {

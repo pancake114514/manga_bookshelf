@@ -1,7 +1,7 @@
 <template>
   <template v-for="cat in cats" :key="cat">
     <div class="field-label">{{ catLabel(cat) }}</div>
-    <n-dynamic-tags v-model:value="draft[cat]" />
+    <n-dynamic-tags :value="props.tags[cat] || []" @update:value="vals => updateCat(cat, vals)" />
   </template>
   <template v-if="props.r18Mode !== 'hidden'">
     <div class="field-label r18-label">R-18</div>
@@ -22,7 +22,6 @@
 </template>
 
 <script setup>
-import { reactive, watch } from 'vue'
 import { NDynamicTags, NSwitch, NButtonGroup, NButton } from 'naive-ui'
 import { CATS, catLabel } from '../constants'
 
@@ -31,37 +30,17 @@ const props = defineProps({
   r18Mode: { type: String, default: 'bool' }, // 'bool' | 'tri' | 'hidden'
 })
 const emit = defineEmits(['update:tags'])
+const cats = CATS
+
+function updateCat(cat, vals) {
+  emit('update:tags', { ...props.tags, [cat]: [...(vals || [])] })
+}
 
 function setR18(val) {
   const next = { ...props.tags }
   if (val === undefined) delete next.r18
   else next.r18 = val
   emit('update:tags', next)
-}
-
-const draft = reactive({ work: [], author: [], character: [], cm: [], censored: [] })
-
-const sameList = (a, b) =>
-  a.length === b.length && a.every((v, i) => v === b[i])
-
-// props → draft：仅在内容实际变化时赋值。
-// 两侧互相 watch 时若每次都重建数组引用，会形成
-// 编辑 → emit → props 变 → 重建 draft → 再 emit 的无界循环（Vue 报递归上限并卡顿），
-// 因此比较内容后再决定是否同步。
-watch(() => props.tags, t => {
-  for (const cat of CATS) {
-    const incoming = t?.[cat] || []
-    if (!sameList(draft[cat], incoming)) draft[cat] = [...incoming]
-  }
-}, { immediate: true, deep: true })
-
-// 任一类别变化时同步上抛（内容与外部一致时不再 emit，彻底切断回流）
-for (const cat of CATS) {
-  watch(() => draft[cat], vals => {
-    const prev = props.tags?.[cat] || []
-    if (sameList(prev, vals)) return
-    emit('update:tags', { ...props.tags, [cat]: [...vals] })
-  }, { deep: true })
 }
 </script>
 

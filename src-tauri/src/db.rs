@@ -231,10 +231,69 @@ const MIGRATE_STEPS: &[(i64, &str)] = &[
 // ── Database ──────────────────────────────────────────────────────────────────
 
 pub struct Database {
-    pub conn: Connection,
+    conn: Connection,
 }
 
 impl Database {
+    pub fn db_path(&self) -> String {
+        self.conn.path().unwrap_or("library.db").to_string()
+    }
+
+    pub fn rollback_if_in_tx(&self) {
+        if !self.conn.is_autocommit() {
+            log::error!("检测到 DB 毒锁内存在未提交事务，强制执行 ROLLBACK");
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+    }
+
+    /// 统一事务封装：成功即 COMMIT，错误时 RAII/显式 ROLLBACK，避免调用方直接触碰 `Connection`
+    pub fn transaction<T, F>(&self, f: F) -> Result<T, String>
+    where
+        F: FnOnce(&Database) -> Result<T, String>,
+    {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("开启事务失败: {e}"))?;
+        match f(self) {
+            Ok(v) => {
+                tx.commit().map_err(|e| format!("提交事务失败: {e}"))?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = tx.rollback();
+                Err(e)
+            }
+        }
+    }
+
+    pub fn storage_path_ids_ci(&self, rel: &str) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM objects WHERE LOWER(storage_path) = LOWER(?1)")
+            .map_err(|e| format!("查询存储路径冲突失败: {e}"))?;
+        let rows = stmt
+            .query_map([rel], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("查询存储路径冲突失败: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取存储路径冲突失败: {e}"))?;
+        Ok(rows)
+    }
+
+    pub fn list_object_storage_paths(&self) -> Result<Vec<(String, String)>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, storage_path FROM objects WHERE storage_path IS NOT NULL AND storage_path != ''",
+            )
+            .map_err(|e| format!("查询对象存储路径失败: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(|e| format!("查询对象存储路径失败: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取对象存储路径失败: {e}"))?;
+        Ok(rows)
+    }
     pub fn open(path: &str) -> Result<Self, String> {
         let conn = Connection::open(path).map_err(|e| format!("打开数据库失败: {e}"))?;
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;")
@@ -369,7 +428,7 @@ impl Database {
                     .ok();
                 if let Some(root) = raw_root.filter(|s| !s.trim().is_empty()) {
                     let clean_root =
-                        crate::library_manager::strip_win_verbatim(root.trim()).into_owned();
+                        crate::path_utils::strip_win_verbatim(root.trim()).into_owned();
                     if clean_root != root {
                         tx.execute(
                             "INSERT OR REPLACE INTO config(key, value) VALUES('storage_root', ?)",
@@ -392,7 +451,7 @@ impl Database {
                     for (oid, sp_opt, cov_opt) in obj_rows {
                         if let Some(sp) = sp_opt.filter(|s| !s.trim().is_empty()) {
                             let rel_sp =
-                                crate::library_manager::to_stored_rel_path(&sp, &clean_root);
+                                crate::path_utils::to_stored_rel_path(&sp, &clean_root);
                             if rel_sp != sp {
                                 tx.execute(
                                     "UPDATE objects SET storage_path=? WHERE id=?",
@@ -403,7 +462,7 @@ impl Database {
                         }
                         if let Some(cov) = cov_opt.filter(|s| !s.trim().is_empty()) {
                             let rel_cov =
-                                crate::library_manager::to_stored_rel_path(&cov, &clean_root);
+                                crate::path_utils::to_stored_rel_path(&cov, &clean_root);
                             if rel_cov != cov {
                                 tx.execute(
                                     "UPDATE objects SET cover_image=? WHERE id=?",
@@ -429,7 +488,7 @@ impl Database {
                         if fp.trim().is_empty() {
                             continue;
                         }
-                        let rel_fp = crate::library_manager::to_stored_rel_path(&fp, &clean_root);
+                        let rel_fp = crate::path_utils::to_stored_rel_path(&fp, &clean_root);
                         if rel_fp != fp {
                             tx.execute(
                                 "UPDATE images SET filepath=? WHERE id=?",
@@ -854,8 +913,8 @@ impl Database {
         let rows: Vec<ObjectRow> = stmt
             .query_map(rusqlite::params_from_iter(params_vec), ObjectRow::from_row)
             .map_err(|e| format!("查询对象失败: {e}"))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取对象行失败: {e}"))?;
         self.assemble_objects(&rows, include_r18)
     }
 
@@ -888,8 +947,8 @@ impl Database {
         let rows: Vec<ObjectRow> = stmt
             .query_map(params![series_id], ObjectRow::from_row)
             .map_err(|e| format!("查询系列分卷失败: {e}"))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取系列分卷行失败: {e}"))?;
         self.assemble_objects(&rows, include_r18)
     }
 
@@ -968,8 +1027,8 @@ impl Database {
                 })
             })
             .map_err(|e| format!("查询系列失败: {e}"))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取系列行失败: {e}"))?;
         Ok(rows)
     }
 
@@ -985,8 +1044,8 @@ impl Database {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(|e| format!("查询标签失败: {e}"))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取标签行失败: {e}"))?;
         Ok(Self::tags_from_raw(&raw))
     }
 
@@ -1104,8 +1163,8 @@ impl Database {
         let vals: Vec<String> = stmt
             .query_map(params![category], |row| row.get::<_, String>(0))
             .map_err(|e| format!("查询标签值失败: {e}"))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取标签值失败: {e}"))?;
         Ok(vals)
     }
 
@@ -1171,8 +1230,8 @@ impl Database {
         let rows: Vec<ImageRow> = stmt
             .query_map(params![obj_id], ImageRow::from_row)
             .map_err(|e| format!("查询图片失败: {e}"))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取图片行失败: {e}"))?;
         Ok(rows)
     }
 
@@ -1185,8 +1244,8 @@ impl Database {
         let mut rows: Vec<ImageRow> = stmt
             .query_map(params![obj_id, img_id], ImageRow::from_row)
             .map_err(|e| format!("查询图片失败: {e}"))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取图片行失败: {e}"))?;
         Ok(rows.pop())
     }
 
@@ -1212,8 +1271,8 @@ impl Database {
         let vals: Vec<String> = stmt
             .query_map([], |row| row.get::<_, String>(0))
             .map_err(|e| format!("查询封面失败: {e}"))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取封面路径失败: {e}"))?;
         Ok(vals)
     }
 
@@ -1226,8 +1285,8 @@ impl Database {
         let vals: Vec<String> = stmt
             .query_map([], |row| row.get::<_, String>(0))
             .map_err(|e| format!("查询图片路径失败: {e}"))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取图片路径失败: {e}"))?;
         Ok(vals)
     }
 
@@ -1242,8 +1301,8 @@ impl Database {
         let rows: Vec<BookmarkRow> = stmt
             .query_map(params![object_id], BookmarkRow::from_row)
             .map_err(|e| format!("查询书签失败: {e}"))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取书签行失败: {e}"))?;
         Ok(rows)
     }
 
@@ -1581,7 +1640,7 @@ mod tests {
     fn migrate_v4_to_v5_backs_up_and_converts_paths_to_relative() {
         let path = tmp_db("v4tov5");
         let root_str = if cfg!(target_os = "windows") { r"\\?\D:\MangaLib" } else { "/srv/mangalib" };
-        let clean_root = crate::library_manager::strip_win_verbatim(root_str);
+        let clean_root = crate::path_utils::strip_win_verbatim(root_str);
         let obj_sp = if cfg!(target_os = "windows") { r"\\?\D:\MangaLib\Book A" } else { "/srv/mangalib/Book A" };
         let img_fp = if cfg!(target_os = "windows") { r"d:\mangalib\Book A\001.PNG" } else { "/srv/mangalib/Book A/001.PNG" };
         let ext_cov = if cfg!(target_os = "windows") { r"E:\Outside\cover.jpg" } else { "/outside/cover.jpg" };

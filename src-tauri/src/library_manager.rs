@@ -1,16 +1,17 @@
 //! 库配置与迁移 — 与 Python 版 library_manager.py 对等
 //!
 //! 三阶段：prepare（计划） → execute（执行） → rollback（回滚）
-//! 含 DB 备份、目录移动回滚、缩略图缓存清理
+//! 含 DB 备份、目录移动回滚与跨盘复制校验。仅依赖 `db` / `path_utils`，不依赖 `service`。
 
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
-use crate::config::THUMB_CACHE_DIR;
 use crate::db::Database;
-use crate::service::LibraryService;
+use crate::path_utils::{
+    is_relative_to, map_path, normalize_lexical_key, normalize_path, resolve_stored_path,
+    strip_win_verbatim, to_stored_rel_path,
+};
 
 #[derive(Debug)]
 pub struct ObjectMigrationPlan {
@@ -34,7 +35,7 @@ pub struct ImagePathUpdate {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MoveKind {
+pub(crate) enum MoveKind {
     Renamed,
     Copied,
 }
@@ -55,193 +56,6 @@ pub fn get_storage_root(db: &Database) -> Option<String> {
         .flatten()
         .filter(|s| !s.trim().is_empty())
         .map(|s| strip_win_verbatim(&s).into_owned())
-}
-
-/// 剥离 Windows 扩展长度前缀 `\\?\` / `\\?\UNC\`，避免持久化进 DB 或前端异常显示
-pub(crate) fn strip_win_verbatim(path: &str) -> Cow<'_, str> {
-    if cfg!(target_os = "windows") {
-        if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
-            return Cow::Owned(format!(r"\\{rest}"));
-        }
-        if let Some(rest) = path.strip_prefix(r"\\?\") {
-            return Cow::Borrowed(rest);
-        }
-    }
-    Cow::Borrowed(path)
-}
-
-/// 纯词法路径键（不触盘 `canonicalize`，对已删除文件与跨分隔符比较稳定，供缓存哈希等使用）
-pub(crate) fn normalize_lexical_key(path: &str) -> String {
-    let stripped = strip_win_verbatim(path.trim());
-    let mut s = stripped.replace('\\', "/");
-    while s.len() > 1 && s.ends_with('/') {
-        if s.len() == 3 && s.as_bytes()[1] == b':' {
-            break;
-        }
-        s.pop();
-    }
-    if cfg!(target_os = "windows") {
-        s = s.to_lowercase();
-    }
-    s
-}
-
-fn component_eq(a: &Component<'_>, b: &Component<'_>) -> bool {
-    if cfg!(target_os = "windows") {
-        a.as_os_str().to_string_lossy().to_lowercase()
-            == b.as_os_str().to_string_lossy().to_lowercase()
-    } else {
-        a == b
-    }
-}
-
-/// 按组件剥离前缀并返回保留原始文件名大小写的 `/` 相对路径；不允许 `..` 或空相对段
-fn strip_prefix_case_preserving(path: &Path, base: &Path) -> Option<String> {
-    let p_comps: Vec<Component<'_>> = path.components().filter(|c| !matches!(c, Component::CurDir)).collect();
-    let b_comps: Vec<Component<'_>> = base.components().filter(|c| !matches!(c, Component::CurDir)).collect();
-    if p_comps.len() <= b_comps.len() {
-        return None;
-    }
-    for (p, b) in p_comps.iter().zip(b_comps.iter()) {
-        if !component_eq(p, b) {
-            return None;
-        }
-    }
-    let mut parts: Vec<String> = Vec::new();
-    for comp in &p_comps[b_comps.len()..] {
-        match comp {
-            Component::Normal(seg) => parts.push(seg.to_string_lossy().to_string()),
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
-            Component::CurDir => {}
-        }
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("/"))
-    }
-}
-
-/// 将绝对路径转为相对 `storage_root` 的 `/` 分隔相对路径；位于库外则返回剥离 `\\?\` 的原路径
-pub(crate) fn to_stored_rel_path(path: &str, storage_root: &str) -> String {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if !Path::new(trimmed).is_absolute() {
-        return trimmed
-            .split(['/', '\\'])
-            .filter(|s| !s.is_empty() && *s != ".")
-            .collect::<Vec<_>>()
-            .join("/");
-    }
-    let clean_path = strip_win_verbatim(trimmed);
-    let clean_root = strip_win_verbatim(storage_root.trim());
-    let p_ref = Path::new(clean_path.as_ref());
-    let r_ref = Path::new(clean_root.as_ref());
-    if let Some(rel) = strip_prefix_case_preserving(p_ref, r_ref) {
-        return rel;
-    }
-    // 处理 symlink / 8.3 短名情况：先对根与已存在父目录 canonicalize 再剥离，保留末段原大小写
-    if let Ok(canon_root_pb) = fs::canonicalize(r_ref) {
-        let canon_root_str = canon_root_pb.to_string_lossy();
-        let canon_root = strip_win_verbatim(&canon_root_str);
-        if let Some(rel) = strip_prefix_case_preserving(p_ref, Path::new(canon_root.as_ref())) {
-            return rel;
-        }
-        if let Ok(canon_path_pb) = fs::canonicalize(p_ref) {
-            let canon_path_str = canon_path_pb.to_string_lossy();
-            let canon_path = strip_win_verbatim(&canon_path_str);
-            if let Some(rel) = strip_prefix_case_preserving(
-                Path::new(canon_path.as_ref()),
-                Path::new(canon_root.as_ref()),
-            ) {
-                return rel;
-            }
-        } else if let (Some(parent), Some(fname)) = (p_ref.parent(), p_ref.file_name()) {
-            if let Ok(canon_parent_pb) = fs::canonicalize(parent) {
-                let rejoined = canon_parent_pb.join(fname);
-                let rejoined_str = rejoined.to_string_lossy();
-                let clean_rejoined = strip_win_verbatim(&rejoined_str);
-                if let Some(rel) = strip_prefix_case_preserving(
-                    Path::new(clean_rejoined.as_ref()),
-                    Path::new(canon_root.as_ref()),
-                ) {
-                    return rel;
-                }
-            }
-        }
-    }
-    clean_path.into_owned()
-}
-
-/// 将 DB 存储的路径（相对 `storage_root` 或历史/库外绝对路径）解析为物理路径
-pub(crate) fn resolve_stored_path(stored: &str, storage_root: Option<&str>) -> String {
-    let trimmed = stored.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if Path::new(trimmed).is_absolute() {
-        return strip_win_verbatim(trimmed).into_owned();
-    }
-    let Some(root) = storage_root.map(str::trim).filter(|s| !s.is_empty()) else {
-        return trimmed.to_string();
-    };
-    let mut pb = PathBuf::from(strip_win_verbatim(root).as_ref());
-    for seg in trimmed.split(['/', '\\']) {
-        if !seg.is_empty() && seg != "." {
-            pb.push(seg);
-        }
-    }
-    pb.to_string_lossy().to_string()
-}
-
-pub(crate) fn normalize_path(path: &str) -> String {
-    let p = PathBuf::from(path);
-    let canonical = fs::canonicalize(&p).unwrap_or(p);
-    let mut s = canonical.to_string_lossy().to_string();
-    if cfg!(target_os = "windows") {
-        s = s.to_lowercase();
-    }
-    s
-}
-
-pub(crate) fn is_relative_to(path: &str, parent: &str) -> bool {
-    // 必须按路径组件比较：字符串 starts_with 会把 D:\Manga2 判成在 D:\Manga 之内
-    let path = PathBuf::from(normalize_path(path));
-    let parent = PathBuf::from(normalize_path(parent));
-    match path.strip_prefix(&parent) {
-        Ok(rest) => !rest.as_os_str().is_empty(),
-        Err(_) => false,
-    }
-}
-
-fn map_path(path: &str, old_dir: &str, new_dir: &str) -> String {
-    let p_clean = strip_win_verbatim(path);
-    let old_clean = strip_win_verbatim(old_dir);
-    let new_clean = strip_win_verbatim(new_dir);
-    let p_ref = Path::new(p_clean.as_ref());
-    let old_ref = Path::new(old_clean.as_ref());
-    let rel_opt = strip_prefix_case_preserving(p_ref, old_ref).or_else(|| {
-        let cp = fs::canonicalize(p_ref).ok()?;
-        let co = fs::canonicalize(old_ref).ok()?;
-        let cp_s = cp.to_string_lossy();
-        let co_s = co.to_string_lossy();
-        strip_prefix_case_preserving(
-            Path::new(strip_win_verbatim(&cp_s).as_ref()),
-            Path::new(strip_win_verbatim(&co_s).as_ref()),
-        )
-    });
-    let Some(rel) = rel_opt else {
-        return path.to_string();
-    };
-    let mut pb = PathBuf::from(new_clean.as_ref());
-    for seg in rel.split('/') {
-        if !seg.is_empty() {
-            pb.push(seg);
-        }
-    }
-    pb.to_string_lossy().to_string()
 }
 
 fn is_cross_device_error(err: &std::io::Error) -> bool {
@@ -465,7 +279,7 @@ fn rollback_moved_dirs(moved_dirs: &[(String, String, MoveKind)]) -> Vec<String>
 
 /// 迁移失败的统一出口：先把已移动的目录送回原位，
 /// 回滚全部成功时只报原始错误，有失败则附上需手工恢复的清单（.bak 此时保留）
-fn migration_failed(err: String, moved_dirs: &[(String, String, MoveKind)]) -> String {
+pub(crate) fn migration_failed(err: String, moved_dirs: &[(String, String, MoveKind)]) -> String {
     let rollback_errors = rollback_moved_dirs(moved_dirs);
     if rollback_errors.is_empty() {
         err
@@ -477,46 +291,32 @@ fn migration_failed(err: String, moved_dirs: &[(String, String, MoveKind)]) -> S
     }
 }
 
-pub fn migrate_library(
-    service: &LibraryService,
+/// 迁移阶段 ①（锁内执行）：生成迁移计划并以 WAL checkpoint + `.bak.tmp` 原子改名创建 `.bak` 备份
+pub(crate) fn prepare_and_backup(
+    db: &Database,
     new_root: &str,
-    progress_cb: ProgressCb,
-) -> Result<(usize, Vec<String>), String> {
-    // 迁移独占：置位期间导入/删除/修复一律拒绝。下面第②步要在不持 DB 锁的情况下
-    // 移动目录，若放任并发写入，它们会按尚未更新的旧 storage_root 落盘，
-    // 迁移完成后这些文件就成了库外孤儿。守卫在函数退出（含错误与 panic 展开）时复位。
-    let _guard = service.begin_migration()?;
+) -> Result<(String, String, Vec<ObjectMigrationPlan>, String), String> {
+    let (old_root, new_root, plans) = prepare_library_migration(db, new_root)?;
+    let db_path = db.db_path();
+    let backup_path = format!("{db_path}.bak");
+    let tmp_backup = format!("{backup_path}.tmp");
+    let backup_result = (|| -> Result<(), String> {
+        db.checkpoint()?;
+        fs::copy(&db_path, &tmp_backup).map_err(|e| format!("复制数据库失败: {e}"))?;
+        fs::rename(&tmp_backup, &backup_path).map_err(|e| format!("备份改名失败: {e}"))?;
+        Ok(())
+    })();
+    if let Err(e) = backup_result {
+        let _ = fs::remove_file(&tmp_backup);
+        return Err(format!("迁移已中止——创建备份失败：{e}"));
+    }
+    Ok((old_root, new_root, plans, backup_path))
+}
 
-    // ── ① 短锁：出计划 + 备份数据库 ──
-    // 备份与计划同处一次持锁内：checkpoint 与复制之间不得有其他写入落进 WAL，
-    // 否则 .bak 副本缺数据；备份失败直接中止（此时还没有移动任何目录）。
-    // 第三步保障：先写 .bak.tmp 再改名，避免复制中途失败时覆盖上一次完好的备份。
-    let (old_root, new_root, plans, backup_path) = {
-        let db = service.lock_db();
-        let (old_root, new_root, plans) = prepare_library_migration(&db, new_root)?;
-        let db_path = db.conn.path().unwrap_or("library.db").to_string();
-        let backup_path = format!("{db_path}.bak");
-        let tmp_backup = format!("{backup_path}.tmp");
-        let backup_result = (|| -> Result<(), String> {
-            db.checkpoint()?;
-            fs::copy(&db_path, &tmp_backup).map_err(|e| format!("复制数据库失败: {e}"))?;
-            fs::rename(&tmp_backup, &backup_path).map_err(|e| format!("备份改名失败: {e}"))?;
-            Ok(())
-        })();
-        if let Err(e) = backup_result {
-            let _ = fs::remove_file(&tmp_backup);
-            return Err(format!("迁移已中止——创建备份失败：{e}"));
-        }
-        (old_root, new_root, plans, backup_path)
-    };
-
-    let total_steps = (plans.len() * 2 + 1).max(1);
-    let mut current_step = 0usize;
-    let mut moved_dirs: Vec<(String, String, MoveKind)> = Vec::new();
-
-    // 收集库外路径警告
+/// 收集位于库根之外、不随本次迁移搬移的图片/封面警告
+pub(crate) fn collect_outside_root_warnings(plans: &[ObjectMigrationPlan]) -> Vec<String> {
     let mut warnings: Vec<String> = Vec::new();
-    for plan in &plans {
+    for plan in plans {
         for update in &plan.image_updates {
             if normalize_lexical_key(&update.old_path) == normalize_lexical_key(&update.new_path) {
                 warnings.push(format!("未迁移的图片（库外路径）：{}", update.old_path));
@@ -529,92 +329,65 @@ pub fn migrate_library(
         }
     }
     warnings.dedup();
+    warnings
+}
 
-    let mut emit = |message: &str| {
-        current_step += 1;
-        if let Some(cb) = progress_cb {
-            cb(current_step, total_steps, message);
+/// 迁移阶段 ②（锁外执行）：批量移动目录（同盘 rename，跨盘 copy+verify）；失败则返回已完成记录供回滚
+pub(crate) fn move_dirs_for_migration(
+    new_root: &str,
+    plans: &[ObjectMigrationPlan],
+    emit: &mut dyn FnMut(&str),
+) -> Result<Vec<(String, String, MoveKind)>, String> {
+    fs::create_dir_all(new_root).map_err(|e| format!("创建新根目录失败: {e}"))?;
+    let mut moved_dirs: Vec<(String, String, MoveKind)> = Vec::new();
+    for plan in plans {
+        emit(&format!("正在迁移：{}", plan.name));
+        match move_dir_with_cross_device_fallback(
+            Path::new(&plan.old_dir),
+            Path::new(&plan.new_dir),
+        ) {
+            Ok(kind) => moved_dirs.push((plan.old_dir.clone(), plan.new_dir.clone(), kind)),
+            Err(e) => return Err(migration_failed(e, &moved_dirs)),
         }
-    };
+    }
+    Ok(moved_dirs)
+}
 
-    // ── ② 无锁：排空在途协议文件读后移动目录（支持跨盘 copy+verify）──
-    service.wait_protocol_reads_drained(std::time::Duration::from_secs(5));
-    fs::create_dir_all(&new_root).map_err(|e| format!("创建新根目录失败: {e}"))?;
-
-    let rename_result: Result<(), String> = (|| {
-        for plan in &plans {
-            emit(&format!("正在迁移：{}", plan.name));
-            let kind = move_dir_with_cross_device_fallback(
-                Path::new(&plan.old_dir),
-                Path::new(&plan.new_dir),
-            )?;
-            moved_dirs.push((plan.old_dir.clone(), plan.new_dir.clone(), kind));
+/// 迁移阶段 ③（锁内执行）：单事务提交全部相对存储路径与 `storage_root`
+pub(crate) fn commit_migration_db(
+    db: &Database,
+    plans: &[ObjectMigrationPlan],
+    new_root: &str,
+    emit: &mut dyn FnMut(&str),
+) -> Result<(), String> {
+    db.transaction(|db| {
+        for plan in plans {
+            emit(&format!("正在更新数据库：{}", plan.name));
+            db.update_object_storage_path(&plan.obj_id, &plan.new_dir_stored)?;
+            for update in &plan.image_updates {
+                db.update_image_filepath(&update.img_id, &update.new_stored)?;
+            }
+            if let Some(new_cover_stored) = &plan.cover_new_stored {
+                db.update_object_cover(&plan.obj_id, new_cover_stored)?;
+            }
         }
+        db.set_config("storage_root", new_root)?;
         Ok(())
-    })();
+    })
+}
 
-    if let Err(e) = rename_result {
-        return Err(migration_failed(e, &moved_dirs));
-    }
-
-    // ── ③ 短锁：数据库更新（RAII 单事务，写入相对存储路径）──
-    let db_result = {
-        let db = service.lock_db();
-        let tx = match db.conn.unchecked_transaction() {
-            Ok(tx) => tx,
-            Err(e) => {
-                return Err(migration_failed(format!("开始事务失败: {e}"), &moved_dirs));
-            }
-        };
-        let inner: Result<(), String> = (|| {
-            for plan in &plans {
-                emit(&format!("正在更新数据库：{}", plan.name));
-                db.update_object_storage_path(&plan.obj_id, &plan.new_dir_stored)?;
-                for update in &plan.image_updates {
-                    db.update_image_filepath(&update.img_id, &update.new_stored)?;
-                }
-                if let Some(new_cover_stored) = &plan.cover_new_stored {
-                    db.update_object_cover(&plan.obj_id, new_cover_stored)?;
-                }
-            }
-            db.set_config("storage_root", &new_root)?;
-            Ok(())
-        })();
-        match inner {
-            Ok(()) => tx.commit().map_err(|e| format!("提交事务失败: {e}")),
-            Err(e) => {
-                let _ = tx.rollback();
-                Err(e)
-            }
-        }
-    };
-    if let Err(e) = db_result {
-        return Err(migration_failed(e, &moved_dirs));
-    }
-
-    service.update_cached_storage_root(Some(new_root.clone()));
-
-    // DB 已提交：清理跨盘复制模式下的旧源目录（删源失败仅进 warning）
-    for (old_dir, _, kind) in &moved_dirs {
+/// DB 提交后的无锁收尾：删除跨盘拷贝模式的源目录，失败记 warning
+pub(crate) fn cleanup_copied_sources(
+    moved_dirs: &[(String, String, MoveKind)],
+    warnings: &mut Vec<String>,
+) {
+    for (old_dir, _, kind) in moved_dirs {
         if *kind == MoveKind::Copied && Path::new(old_dir).exists() {
             if let Err(e) = fs::remove_dir_all(old_dir) {
                 warnings.push(format!("跨盘迁移后旧目录未能自动删除（可手动清理）：{old_dir}: {e}"));
             }
         }
     }
-
-    emit("迁移完成");
-
-    // 清理旧根的缩略图缓存
-    let old_cache = Path::new(&old_root).join(THUMB_CACHE_DIR);
-    if old_cache.is_dir() {
-        let _ = fs::remove_dir_all(&old_cache);
-    }
-
-    // 清理备份（迁移成功才删；失败路径保留 .bak 作为手工恢复手段）
-    let _ = fs::remove_file(&backup_path);
-
-    Ok((plans.len(), warnings))
 }
 
 // ── 单元测试（对标原 Python 版 test_library_manager 语义）───────────────────
@@ -682,7 +455,7 @@ mod tests {
         // 占位：让备份临时文件路径无法写入（复制阶段失败）
         std::fs::create_dir_all(d.join("lib.db.bak.tmp")).unwrap();
 
-        let res = migrate_library(&svc, new_root.to_str().unwrap(), None);
+        let res = svc.migrate_library(new_root.to_str().unwrap(), None);
         assert!(res.is_err(), "备份失败必须中止迁移");
         let msg = res.unwrap_err();
         assert!(msg.contains("中止") || msg.contains("备份"), "错误应说明备份中止: {msg}");
@@ -739,25 +512,6 @@ mod tests {
         assert!(old_root.join("obj2").is_dir(), "obj2 应回到原位");
         assert!(!new_root.join("obj1").exists());
         assert!(!new_root.join("obj2").exists());
-        let _ = fs::remove_dir_all(&d);
-    }
-
-    /// 路径包含判定必须按组件比较：字符串 starts_with 会把同前缀的兄弟目录
-    /// （Manga2）误判成位于 Manga 之内，从而错误拒绝一次合法迁移
-    #[test]
-    fn is_relative_to_compares_path_components() {
-        let d = std::env::temp_dir().join(format!("ms_test_rel_{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(d.join("Manga/sub")).unwrap();
-        let manga = d.join("Manga");
-        assert!(is_relative_to(d.join("Manga/sub").to_str().unwrap(), manga.to_str().unwrap()));
-        assert!(
-            !is_relative_to(d.join("Manga2").to_str().unwrap(), manga.to_str().unwrap()),
-            "同前缀兄弟目录不应视为包含"
-        );
-        assert!(
-            !is_relative_to(manga.to_str().unwrap(), manga.to_str().unwrap()),
-            "同一目录由『新旧目录相同』分支负责"
-        );
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -827,7 +581,7 @@ mod tests {
         let (svc, d, _oid) = seeded_for_backup("flag");
         let old_root = d.join("storage");
 
-        let err = migrate_library(&svc, old_root.to_str().unwrap(), None).unwrap_err();
+        let err = svc.migrate_library(old_root.to_str().unwrap(), None).unwrap_err();
         assert!(err.contains("无需迁移"), "{err}");
         assert!(
             !svc.migrating.load(std::sync::atomic::Ordering::SeqCst),
@@ -837,7 +591,7 @@ mod tests {
         let new_root = d.join("new");
         fs::create_dir_all(&new_root).unwrap();
         let (moved, _warnings) =
-            migrate_library(&svc, new_root.to_str().unwrap(), None).unwrap();
+            svc.migrate_library(new_root.to_str().unwrap(), None).unwrap();
         assert_eq!(moved, 1);
         assert!(!svc.migrating.load(std::sync::atomic::Ordering::SeqCst));
         let objs = svc.get_all_objects(true).unwrap();
@@ -875,26 +629,5 @@ mod tests {
         assert!(!dst.exists(), "Copied 回滚应清除新目标");
         assert!(src.join("Page01.PNG").is_file(), "Copied 回滚应保留源目录");
         let _ = fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn map_path_preserves_original_filename_casing() {
-        let old_dir = if cfg!(target_os = "windows") { r"\\?\C:\Manga\OldBook" } else { "/manga/OldBook" };
-        let input = if cfg!(target_os = "windows") { r"c:\manga\oldbook\Chapter01\Page_ABC.PNG" } else { "/manga/OldBook/Chapter01/Page_ABC.PNG" };
-        let new_dir = if cfg!(target_os = "windows") { r"D:\Library\NewBook" } else { "/lib/NewBook" };
-        let mapped = map_path(input, old_dir, new_dir);
-        assert!(mapped.ends_with("Page_ABC.PNG"), "不得破坏文件名原始大小写: {mapped}");
-        assert!(mapped.contains("Chapter01"), "不得破坏子目录原始大小写: {mapped}");
-    }
-
-    #[test]
-    fn to_stored_rel_path_and_resolve_roundtrip_strips_verbatim_prefix() {
-        let root = if cfg!(target_os = "windows") { r"\\?\D:\Books" } else { "/mnt/books" };
-        let full = if cfg!(target_os = "windows") { r"\\?\d:\books\Series A\Vol 01.PNG" } else { "/mnt/books/Series A/Vol 01.PNG" };
-        let rel = to_stored_rel_path(full, root);
-        assert_eq!(rel, "Series A/Vol 01.PNG");
-        let resolved = resolve_stored_path(&rel, Some(root));
-        assert!(!resolved.starts_with(r"\\?\"));
-        assert!(resolved.ends_with("Vol 01.PNG"));
     }
 }

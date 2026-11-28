@@ -10,107 +10,12 @@ mod db;
 mod error;
 mod file_ops;
 mod library_manager;
+mod path_utils;
+mod protocol;
 mod service;
 mod thumbnail;
 
-use commands::{
-    cached_thumb_path, get_thumbnail_path, is_path_within_storage_root, resolve_image_url,
-};
 use service::LibraryService;
-
-/// 缩略图生成并发上限。
-/// 首次打开详情页时 WebView 会同时涌入上百个图片请求，若每个都裸开线程
-/// 各自解码+Lanczos 缩放，会瞬间吃满所有核心（风扇狂转）。用计数信号量
-/// 把"重活"（缓存未命中的缩略图生成）限制在少数几个线程，其余排队。
-const THUMB_CONCURRENCY: usize = 2;
-
-struct Semaphore {
-    count: std::sync::Mutex<usize>,
-    cond: std::sync::Condvar,
-}
-
-struct SemaphorePermit<'a>(&'a Semaphore);
-
-impl Drop for SemaphorePermit<'_> {
-    fn drop(&mut self) {
-        self.0.release();
-    }
-}
-
-impl Semaphore {
-    fn new(permits: usize) -> Self {
-        Self {
-            count: std::sync::Mutex::new(permits),
-            cond: std::sync::Condvar::new(),
-        }
-    }
-
-    /// 获取一个 RAII 许可（无可用时阻塞排队，Drop 时自动归还，防 panic 永久死锁）
-    fn acquire(&self) -> SemaphorePermit<'_> {
-        let mut n = self.count.lock().unwrap_or_else(|p| p.into_inner());
-        while *n == 0 {
-            n = self.cond.wait(n).unwrap_or_else(|p| p.into_inner());
-        }
-        *n -= 1;
-        SemaphorePermit(self)
-    }
-
-    /// 归还一个许可
-    fn release(&self) {
-        let mut n = self.count.lock().unwrap_or_else(|p| p.into_inner());
-        *n += 1;
-        self.cond.notify_one();
-    }
-}
-
-static THUMB_SEMAPHORE: std::sync::OnceLock<Semaphore> = std::sync::OnceLock::new();
-
-fn thumb_semaphore() -> &'static Semaphore {
-    THUMB_SEMAPHORE.get_or_init(|| Semaphore::new(THUMB_CONCURRENCY))
-}
-
-/// 自定义协议有界工作线程池：避免数百张封面/页图并发加载时无上限 spawn 系统线程
-const PROTOCOL_WORKERS: usize = 8;
-/// 协议单文件响应大小上限（128 MB），避免超大原图并发读入内存引发 OOM
-const MAX_SERVE_IMAGE_BYTES: u64 = 128 * 1024 * 1024;
-
-type ProtocolJob = Box<dyn FnOnce() + Send + 'static>;
-
-struct ProtocolPool {
-    tx: std::sync::mpsc::Sender<ProtocolJob>,
-}
-
-impl ProtocolPool {
-    fn new(workers: usize) -> Self {
-        let (tx, rx) = std::sync::mpsc::channel::<ProtocolJob>();
-        let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
-        for idx in 0..workers {
-            let rx = std::sync::Arc::clone(&rx);
-            let _ = std::thread::Builder::new()
-                .name(format!("mangashelf-proto-{idx}"))
-                .spawn(move || loop {
-                    let job = {
-                        let guard = rx.lock().unwrap_or_else(|p| p.into_inner());
-                        guard.recv()
-                    };
-                    match job {
-                        Ok(job) => job(),
-                        Err(_) => break,
-                    }
-                });
-        }
-        Self { tx }
-    }
-
-    fn spawn(&self, job: impl FnOnce() + Send + 'static) {
-        let _ = self.tx.send(Box::new(job));
-    }
-}
-
-fn protocol_pool() -> &'static ProtocolPool {
-    static POOL: std::sync::OnceLock<ProtocolPool> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| ProtocolPool::new(PROTOCOL_WORKERS))
-}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -142,70 +47,9 @@ pub fn run() {
 
             // 异步协议交由有界工作线程池处理，既不堵塞 WebView2 UI 线程，也防止线程暴涨
             let app = ctx.app_handle().clone();
-            protocol_pool().spawn(move || {
+            protocol::protocol_pool().spawn(move || {
                 let svc = app.state::<LibraryService>();
-                let Some(_read_guard) = svc.try_begin_protocol_read() else {
-                    let resp = tauri::http::Response::builder()
-                        .status(503)
-                        .body(std::borrow::Cow::Borrowed("Library migration in progress".as_bytes()))
-                        .unwrap();
-                    responder.respond(resp);
-                    return;
-                };
-                let response = match resolve_image_url(&svc, &url) {
-                    Ok((path, thumb_size)) => {
-                        if !is_path_within_storage_root(&svc, &path) {
-                            log::warn!("拒绝读取图库目录之外的路径: {path} | {url}");
-                            tauri::http::Response::builder()
-                                .status(403)
-                                .body(std::borrow::Cow::Borrowed("Forbidden".as_bytes()))
-                                .unwrap()
-                        } else if let Some(size) = thumb_size {
-                            if !config::is_supported_image(&path) {
-                                log::warn!("拒绝将非图片文件作为缩略图源直出: {path}");
-                                tauri::http::Response::builder()
-                                    .status(415)
-                                    .body(std::borrow::Cow::Borrowed(
-                                        "Unsupported Media Type".as_bytes(),
-                                    ))
-                                    .unwrap()
-                            } else {
-                                // 需要缩略图：先无锁探测缓存，命中则直接读文件（轻，
-                                // 不占许可）；未命中则排队生成（重活，受并发上限约束）
-                                let sem = thumb_semaphore();
-                                let kind = format!("{}_{}", size.0, size.1);
-                                if let Some(cached) = cached_thumb_path(&svc, &path, &kind) {
-                                    read_file_response(&cached)
-                                } else {
-                                    let _permit = sem.acquire();
-                                    get_thumbnail_path(&svc, &path, &kind)
-                                        .map(|p| read_file_response(&p))
-                                        .unwrap_or_else(|_| read_file_response(&path))
-                                }
-                            }
-                        } else if !config::is_supported_image(&path) {
-                            // 原图或 .thumb 直出时也必须确保是受支持图片（或经魔数验证）
-                            match file_ops::sniff_image_file(std::path::Path::new(&path)) {
-                                Ok(Some(_)) => read_file_response(&path),
-                                _ => tauri::http::Response::builder()
-                                    .status(415)
-                                    .body(std::borrow::Cow::Borrowed(
-                                        "Unsupported Media Type".as_bytes(),
-                                    ))
-                                    .unwrap(),
-                            }
-                        } else {
-                            read_file_response(&path)
-                        }
-                    }
-                    Err(e) => {
-                        log::warn!("解析图片 URL 失败: {e} | {url}");
-                        tauri::http::Response::builder()
-                            .status(404)
-                            .body(e.into_bytes().into())
-                            .unwrap()
-                    }
-                };
+                let response = protocol::handle_mangashelf_request(&svc, &url);
                 responder.respond(response);
             });
         })
@@ -322,58 +166,4 @@ fn show_startup_error(app: &tauri::AppHandle, db_path: &str, err: &str) {
         .title("MangaShelf 启动失败")
         .kind(MessageDialogKind::Error)
         .blocking_show();
-}
-
-fn read_file_response(path: &str) -> tauri::http::Response<std::borrow::Cow<'static, [u8]>> {
-    match std::fs::metadata(path) {
-        Ok(meta) if meta.len() > MAX_SERVE_IMAGE_BYTES => {
-            log::warn!("拒绝读取超大文件（{} 字节）: {path}", meta.len());
-            return tauri::http::Response::builder()
-                .status(413)
-                .body(std::borrow::Cow::Borrowed("Payload Too Large".as_bytes()))
-                .unwrap();
-        }
-        Err(_) => {
-            return tauri::http::Response::builder()
-                .status(404)
-                .body(std::borrow::Cow::Borrowed("File not found".as_bytes()))
-                .unwrap();
-        }
-        Ok(_) => {}
-    }
-    match std::fs::read(path) {
-        Ok(data) => {
-            let mime = guess_mime(path);
-            tauri::http::Response::builder()
-                .status(200)
-                .header("Content-Type", mime)
-                .header("X-Content-Type-Options", "nosniff")
-                .header("Cache-Control", "max-age=3600")
-                .body(std::borrow::Cow::Owned(data))
-                .unwrap()
-        }
-        Err(_) => tauri::http::Response::builder()
-            .status(404)
-            .body(std::borrow::Cow::Borrowed("File not found".as_bytes()))
-            .unwrap(),
-    }
-}
-
-fn guess_mime(path: &str) -> &'static str {
-    let lower = path.to_lowercase();
-    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
-        "image/jpeg"
-    } else if lower.ends_with(".png") {
-        "image/png"
-    } else if lower.ends_with(".webp") {
-        "image/webp"
-    } else if lower.ends_with(".gif") {
-        "image/gif"
-    } else if lower.ends_with(".bmp") {
-        "image/bmp"
-    } else if lower.ends_with(".tif") || lower.ends_with(".tiff") {
-        "image/tiff"
-    } else {
-        "application/octet-stream"
-    }
 }

@@ -16,13 +16,17 @@
         <div class="group-title">评分</div>
         <div class="stars">
           <span v-for="n in 5" :key="n" class="star" :class="{ on: n <= minRating }"
-                tabindex="0" :title="`${n} 星及以上`"
+                role="button" tabindex="0" :aria-pressed="n <= minRating" :aria-label="`${n} 星及以上`"
+                :title="`${n} 星及以上`"
                 @click="setRatingFilter(n)"
                 @keydown.enter.prevent="setRatingFilter(n)"
                 @keydown.space.prevent="setRatingFilter(n)">
             <IconStarFill :size="17" />
           </span>
-          <span v-if="minRating" class="star-clear" @click="clearRatingFilter">清除</span>
+          <span v-if="minRating" class="star-clear" role="button" tabindex="0"
+                @click="clearRatingFilter"
+                @keydown.enter.prevent="clearRatingFilter"
+                @keydown.space.prevent="clearRatingFilter">清除</span>
         </div>
       </div>
 
@@ -32,7 +36,7 @@
         <div class="chips">
           <span v-for="v in seriesNames" :key="v" class="chip"
                 :class="{ active: (store.filters.series || []).includes(v) }"
-                tabindex="0"
+                role="button" tabindex="0" :aria-pressed="(store.filters.series || []).includes(v)"
                 @click="toggle('series', v)"
                 @keydown.enter.prevent="toggle('series', v)"
                 @keydown.space.prevent="toggle('series', v)">{{ v }}</span>
@@ -44,7 +48,7 @@
         <div class="chips">
           <span v-for="v in values" :key="v" class="chip"
                 :class="{ active: (store.filters[cat] || []).includes(v) }"
-                tabindex="0"
+                role="button" tabindex="0" :aria-pressed="(store.filters[cat] || []).includes(v)"
                 @click="toggle(cat, v)"
                 @keydown.enter.prevent="toggle(cat, v)"
                 @keydown.space.prevent="toggle(cat, v)">{{ v }}</span>
@@ -57,8 +61,12 @@
     </div>
 
     <!-- 收起态细条：点击任意处展开 -->
-    <div class="side-rail" title="展开侧栏（Ctrl+B）" @click="toggleSidebar('shelf')">
-      <button class="side-toggle"><IconChevronRight :size="13" /></button>
+    <div class="side-rail" role="button" tabindex="0" title="展开侧栏（Ctrl+B）"
+         aria-label="展开筛选侧栏"
+         @click="toggleSidebar('shelf')"
+         @keydown.enter.prevent="toggleSidebar('shelf')"
+         @keydown.space.prevent="toggleSidebar('shelf')">
+      <button class="side-toggle" tabindex="-1"><IconChevronRight :size="13" /></button>
       <span class="rail-label">筛选</span>
     </div>
     <div class="side-divider" title="拖动调整宽度，双击收起/展开"

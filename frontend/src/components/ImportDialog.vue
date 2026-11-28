@@ -119,7 +119,7 @@ import { store, loadLibraryMeta } from '../store'
 import TagFields from './TagFields.vue'
 import { IconFolder, IconLibrary, IconImage } from './icons'
 import { parseMangaName, applyParsedTags } from '../naming'
-import { CATS } from '../constants'
+import { useBatchImport } from '../composables/useBatchImport'
 
 const props = defineProps({ show: Boolean })
 const emit = defineEmits(['update:show', 'done'])
@@ -140,21 +140,27 @@ const selectedFiles = ref([])
 const errMsg = ref('')
 const busy = ref(false)
 
-// 批量导入状态
-const batchEntries = ref([])      // { folder, path, image_count, name, checked }
-const batchRunning = ref(false)
-const batchCancelled = ref(false)
-const batchResults = ref([])      // { folder, ok, error? }
-const batchIndex = ref(0)
-const batchTotal = ref(0)
-
-let scanGen = 0
-let batchRunId = 0
-let activeBatchToken = null
-
-const checkedCount = computed(() => batchEntries.value.filter(e => e.checked).length)
-const batchProgress = computed(() =>
-  batchTotal.value ? Math.round((batchIndex.value / batchTotal.value) * 100) : 0)
+const {
+  batchEntries,
+  batchRunning,
+  batchCancelled,
+  batchResults,
+  batchProgress,
+  checkedCount,
+  openBatchPicker,
+  resetBatchScan,
+  resetBatchState,
+  resetBatchProgress,
+  runBatch,
+} = useBatchImport({
+  mode,
+  show,
+  errMsg,
+  newTags,
+  rating,
+  message,
+  onDone: () => emit('done'),
+})
 
 const objectOptions = computed(() =>
   store.catalog.map(o => ({ label: o.name, value: o.id })))
@@ -167,26 +173,14 @@ function resetModeFields() {
   targetId.value = null
   selectedFiles.value = []
   errMsg.value = ''
-  resetBatchScan()
-  batchResults.value = []
-  batchIndex.value = 0
-  batchTotal.value = 0
+  resetBatchProgress()
 }
 
 // 重置全部表单状态（关闭弹窗 / 导入成功时调用）
 function resetAll() {
-  if (activeBatchToken) activeBatchToken.cancelled = true
-  activeBatchToken = null
-  batchRunId++
+  resetBatchState()
   mode.value = null
   resetModeFields()
-  batchRunning.value = false
-  batchCancelled.value = false
-}
-
-function resetBatchScan() {
-  scanGen++
-  batchEntries.value = []
 }
 
 // 切换导入模式，同时重置各模式残留字段；
@@ -196,15 +190,6 @@ function setMode(m) {
   resetModeFields()
   mode.value = m
   if (m === 'batch') openBatchPicker()
-}
-
-async function openBatchPicker() {
-  const dirs = await dialog.pickDirs('选择多个漫画文件夹（可按住 Ctrl 多选）')
-  if (!dirs.length) {
-    if (mode.value === 'batch') mode.value = null   // 取消选择 → 回到方式列表
-    return
-  }
-  await addEntries(dirs)
 }
 
 // 弹窗关闭（点 X / 遮罩，未点「返回」）时也全部重置
@@ -239,103 +224,6 @@ async function pickImages() {
 
 function removeFile(i) {
   selectedFiles.value.splice(i, 1)
-}
-
-// ── 批量导入 ──
-async function addEntries(paths) {
-  const myScan = ++scanGen
-  const existing = new Set(batchEntries.value.map(e => e.path))
-  const added = []
-  for (const p of paths) {
-    if (myScan !== scanGen) return
-    if (existing.has(p)) continue
-    existing.add(p)
-    let count = 0
-    // 读取失败（无权限/网络盘断开）必须显式呈现，不能静默按 0 处理：
-    // 后端此时会创建 0 图对象并返回成功，用户看不到任何异常
-    let count_error = null
-    try {
-      count = await api.countImages(p)
-    } catch (e) {
-      count_error = e.message || String(e)
-    }
-    if (myScan !== scanGen) return
-    const folder = p.split(/[\\/]/).filter(Boolean).pop() || p
-    const parsed = parseMangaName(folder)
-    added.push({
-      path: p,
-      folder,
-      image_count: count,
-      count_error,
-      name: parsed.full || folder,  // 对象名 = 全名（去数字编号），命名规则解析预填
-      checked: count > 0,
-    })
-  }
-  if (myScan !== scanGen) return
-  if (!added.length) { errMsg.value = '所选文件夹已在清单中'; return }
-  batchEntries.value = [...batchEntries.value, ...added]
-}
-
-// 单个子项的最终标签 = 命名规则解析值 + 统一标签（合并去重，解析值在前）
-function mergeBatchTags(entry) {
-  const parsed = parseMangaName(entry.folder)
-  const tags = {}
-  for (const cat of CATS) {
-    const merged = new Set()
-    if (parsed[cat]) merged.add(parsed[cat])
-    for (const v of newTags.value[cat] || []) merged.add(v)
-    if (merged.size) tags[cat] = [...merged]
-  }
-  if (newTags.value.r18 === true) tags.r18 = true
-  if (rating.value) tags.rating = [String(rating.value)]
-  return tags
-}
-
-async function runBatch() {
-  const items = batchEntries.value.filter(e => e.checked)
-  if (!items.length) { errMsg.value = '请至少勾选一个子文件夹'; return }
-  const myRun = ++batchRunId
-  const token = { cancelled: false }
-  activeBatchToken = token
-  batchRunning.value = true
-  batchCancelled.value = false
-  batchResults.value = []
-  batchIndex.value = 0
-  batchTotal.value = items.length
-  for (const e of items) {
-    if (token.cancelled || batchCancelled.value || myRun !== batchRunId || !show.value) break
-    const displayName = e.name.trim() || e.folder
-    try {
-      const check = await api.validateName(displayName)
-      if (!check.ok) throw new Error(check.error)
-      await api.importDirectory({
-        source_dir: e.path,
-        name: displayName,
-        tags: mergeBatchTags(e),
-        is_new: true,
-      })
-      if (token.cancelled || myRun !== batchRunId) return
-      batchResults.value.push({ folder: displayName, ok: true })
-    } catch (err) {
-      if (token.cancelled || myRun !== batchRunId) return
-      batchResults.value.push({ folder: displayName, ok: false, error: err.message })
-    }
-    batchIndex.value++
-  }
-  if (token.cancelled || myRun !== batchRunId) return
-  if (activeBatchToken === token) activeBatchToken = null
-  batchRunning.value = false
-  loadLibraryMeta()
-  emit('done')
-  const okN = batchResults.value.filter(r => r.ok).length
-  const failN = batchResults.value.length - okN
-  if (batchCancelled.value) {
-    message.info(`已停止：成功 ${okN}，失败 ${failN}，剩余未导入`)
-  } else if (failN === 0) {
-    message.success(`批量导入完成：${okN} 个全部成功`)
-  } else {
-    message.warning(`批量导入结束：成功 ${okN}，失败 ${failN}（详见列表）`)
-  }
 }
 
 async function run() {
