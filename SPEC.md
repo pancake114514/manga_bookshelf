@@ -4,12 +4,12 @@
 | --- | --- |
 | 项目 | MangaShelf（Tauri 2 + Rust + Vue 3） |
 | 规格对象 | 当前活跃工作项：**前后端系统性缺陷修复与协议一致性治理（Phase 0–4 全部完成）** |
-| 任务类型 | **代码修复与工程治理（Phase 0–4 自动化门禁全绿，待真机冒烟）。** |
+| 任务类型 | **代码修复与工程治理（Phase 0–4 全部完成，发布 v0.2.0）。** |
 | 规格版本 | 2026-11 第 6 版 |
-| 状态 | **Phase 0 – Phase 4 已全部落地（待真机冒烟验收）** |
+| 状态 | **Phase 0 – Phase 4 已全部完成（发布 v0.2.0）** |
 | 可执行规格 | [specs/2026-11-remediation-plan.md](specs/2026-11-remediation-plan.md)（上一轮文档回填规格已归档：[specs/2026-11-doc-backfill.md](specs/2026-11-doc-backfill.md)） |
 | 产品事实源 | [wiki/M1-Requirements.md](wiki/M1-Requirements.md)、[wiki/产品定义与边界.md](wiki/产品定义与边界.md)、[wiki/产品术语表.md](wiki/产品术语表.md) |
-| 代码基线 | 分支 `master`（基于 `f65df0a` 完成 Phase 4） |
+| 代码基线 | 分支 `master`（`382c328`，发布 `v0.2.0`） |
 
 ## 1. 背景与目标
 
@@ -33,8 +33,7 @@
 
 ## 3. 范围与排除项
 
-- **当前已执行**：仅文档更新与计划书落盘，未修改任何源码、配置或数据库。
-- **下一批待批准执行**：严格按 [specs/2026-11-remediation-plan.md](specs/2026-11-remediation-plan.md) §4 的 Phase 0 + Phase 1 文件级清单推进。
+- **已完成范围**：Phase 0–4 与布局滚动修复已全部落地并发布 `v0.2.0`；后续若需增量需求再另立新规格。
 - **不直接操作用户真实数据库**：所有 Schema/数据变更均通过 Rust 迁移逻辑与单元测试验证，遵循既有约束。
 
 ## 4. 验收门禁（DoD）

@@ -1,6 +1,6 @@
 # MangaShelf 交接说明（handoff）
 
-更新时间：2026-11-01（快照）· 增量补记 2026-11-10 / 11-11 · 分支 `master` · 版本 v0.1.1（`src-tauri/Cargo.toml` / `frontend/package.json` 未递增，仍是 0.1.1）
+更新时间：2026-11-01（快照）· 增量补记 2026-11-10 / 11-11 / 11-28 / 12-03 · 分支 `master` · 版本 v0.2.0（三处版本号同步递增并打 tag `v0.2.0`）
 
 > **历史快照**：§1–§6 记录 2026-11-01 的交接状态，不是当前需求；§0 为 2026-11-10/11 的增量补记。
 > 产品与技术事实源见 `wiki/`、`docs/technical/`、`SPEC.md`（路由见 `AGENTS.MD` §7）。文中与代码不一致处以代码为准。
@@ -146,12 +146,13 @@
   - **Batch 4D（无障碍与样式收口）**：书签/搜索建议/缩略图语义按钮与 ARIA；`.app-shell .n-button` 迁入 `themeOverrides`、`100vh` 改 `flex: 1`；修正 `ObjectCard` 徽标重叠与单页进度细节；补充组件级测试。
 - **待真机冒烟（`node dev.mjs`）**：Phase 1–3 核心功能回归 + 窗口缩放/侧栏拖动/密度/分组折叠/R-18 显隐切换 FLIP 重排动画手测（清单见 `specs/2026-11-remediation-plan.md` §6）。
 
-### 0.14 2026-11-28 Phase 4 架构解耦、组件模块化、CI 收口与无障碍实施完成
+### 0.14 2026-11-28 / 12-03 Phase 4 架构解耦、滚动修复与 `v0.2.0` 发布（`382c328`）
 
 - **Batch 4A（CI 与依赖）**：`.github/workflows/ci.yml` 补入前端 `npm test`、`npm run lint`、`npm run typecheck`；`src-tauri/Cargo.toml` 将 `tauri-plugin-single-instance` 升为稳定版 `2`；`frontend/src/main.js` 仅非 `DEV` 构建拦截 F12 / DevTools。
 - **Batch 4B（后端分层解耦）**：新建 `path_utils.rs` 收敛纯路径工具，彻底打破 `service` ↔ `library_manager` 循环依赖（`LibraryService::migrate_library` 协调迁移阶段）；私有化 `Database::conn` 并新增 `transaction`/`db_path`/`rollback_if_in_tx`/`storage_path_ids_ci`/`list_object_storage_paths`，清理 `db.rs` 全部 10 处 `.filter_map` 吞错；新建 `protocol.rs` 承接 URL 解析（直接传 `(u32, u32)` 尺寸）与 `ProtocolPool`/`Semaphore`；收紧 `set_config_value`（trim + 4096B 上限）与 `config::db_path()`（`PathBuf` + trim `MANGASHELF_DB`）。
 - **Batch 4C（前端组件拆分与交互）**：新增集中式快捷键协调器 `composables/useHotkeys.js`（替换 `App`/`TopBar`/`Bookshelf`/`Reader` 各自 `window` 监听）；拆分出 `useShelfBatch.js`、`useReaderBookmarks.js`、`useReaderViewport.js`、`useBatchImport.js`；将 `ObjectCard` 右键 `<n-dropdown>` 上提至 `Bookshelf` 单实例；`DirectoryView` 补 120/批渐进渲染与 Enter/Space 键盘打开；`TagFields` 改单向受控；修复 `sidebar.js` 监听器清理、`TopBar` 详情页搜索切回与外清同步、`windowState.js` 6px 双击防抖。
 - **Batch 4D（无障碍、主题与单测）**：`DirectorySidebar`/`TagSidebar`/`TopBar` 补语义 `<button>`/`aria-pressed`/`aria-current`；`ObjectCard` `.done-badge` 移至右下角并支持 `:focus-within` 显现操作栏；`utils.readProgressPct` 对单页返回 `100`；`theme.js` `themeOverrides.Button` 收口按钮样式覆写、视口容器改 `height: 100%`/`flex: 1`；新增 `frontend/test/utils.test.mjs`。
+- **布局滚动条修复与发版**：在 `frontend/src/styles.css` 将 `#app > .n-config-provider` 纳入 `height: 100%` 传递链路，修复 `.n-config-provider` 包裹层截断高度导致的右侧滚动条消失与鼠标滚轮失效（`382c328`）；随后收口文档并同步升级三处版本号发布 `v0.2.0`。
 - **验证门禁（全绿）**：Rust `cargo test --lib` **103/103** 通过、`cargo clippy --all-targets -- -D warnings` 零告警；前端 `npm test`（`api.test.mjs` 16、`naming.test.mjs` 12、`reflow.test.mjs` 13、`utils.test.mjs` 9 全 PASS）、`npm run lint`、`npm run typecheck` 与 `npm run build` 全部通过。
 
 ## 1. 当前状态

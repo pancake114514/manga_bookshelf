@@ -7,21 +7,21 @@ MangaShelf 的技术文档索引。本目录所有结论以 `src-tauri/src/` 与
 | --- | --- |
 | **README.md**（本页） | 技术栈与版本、进程/线程模型、分层、模块职责（含行数）、文档导航 |
 | [架构与模块](架构与模块.md) | 逐模块关键函数（带行号）、Builder 装配顺序、导入/删除/迁移/校验/缩略图的调用关系 |
-| [数据模型](数据模型.md) | 完整 DDL（v1 基线 + v2/v3/v4 增量）、字段语义、索引与唯一约束、CASCADE、存储布局、URL 规则 |
-| [接口清单](接口清单.md) | 24 个 Tauri command 的入参/返回/副作用/错误形态、`mangashelf://` 协议、前端 `api.js` 映射 |
+| [数据模型](数据模型.md) | 完整 DDL（v1 基线 + v2/v3/v4/v5 增量）、字段语义、索引与唯一约束、CASCADE、存储布局、URL 规则 |
+| [接口清单](接口清单.md) | 25 个 Tauri command 的入参/返回/副作用/错误形态、`mangashelf://` 协议、前端 `api.js` 映射 |
 | [前端结构](前端结构.md) | Vue3 应用结构、渲染优先级、store 持久化键、api/theme/sidebar/windowState/naming、组件清单 |
 | [质量与构建](质量与构建.md) | clippy/cargo test/vite build/CI/Release、本地开发端口协商、产物路径、约定与验证边界 |
 
 ## 1. 技术栈与版本
 
-版本号三处一致为 **0.1.1**：`src-tauri/Cargo.toml:3`、`src-tauri/tauri.conf.json:4`、`frontend/package.json:4`。
+版本号三处一致为 **0.2.0**：`src-tauri/Cargo.toml:3`、`src-tauri/tauri.conf.json:4`、`frontend/package.json:4`。
 
 | 组件 | 声明（Cargo.toml / package.json） | 锁定（Cargo.lock / package-lock.json） | 依据 |
 | --- | --- | --- | --- |
 | Rust edition / MSRV | 2021 / 1.77 | — | src-tauri/Cargo.toml:6-7 |
 | Tauri | `2` | 2.11.5 | src-tauri/Cargo.toml:17；Cargo.lock |
 | tauri-macros（`#[tauri::command]` 参数改写规则） | — | 2.6.3 | Cargo.lock |
-| tauri-plugin-single-instance | `2.0.0-rc.5` | 2.4.5 | src-tauri/Cargo.toml:29 |
+| tauri-plugin-single-instance | `2` | 2.4.5 | src-tauri/Cargo.toml:29 |
 | tauri-plugin-dialog / opener | `2` | 2.7.3 / 2.5.5 | src-tauri/Cargo.toml:18-19 |
 | rusqlite（bundled SQLite） | `0.32` | 0.32.1（libsqlite3-sys 0.30.1） | src-tauri/Cargo.toml:22 |
 | image | `0.25`，features：jpeg/png/bmp/webp/gif/tiff | 0.25.10 | src-tauri/Cargo.toml:24 |
@@ -35,7 +35,7 @@ MangaShelf 的技术文档索引。本目录所有结论以 `src-tauri/src/` 与
 
 其他关键配置：
 
-- 无边框窗口（`decorations:false`，1280×820，最小 1000×680）、`"csp": null`：`src-tauri/tauri.conf.json:19-33`。
+- 无边框窗口（`decorations:false`，1280×820，最小 1000×680）、显式 CSP（收紧 `default-src 'self'`、`img-src` 放行 `mangashelf` 协议等）：`src-tauri/tauri.conf.json:19-33`。
 - 权限集仅窗口控制 + `dialog:allow-open`：`src-tauri/capabilities/default.json:6-22`（`fs`/`shell` 已移除）。
 - release：`opt-level=3`、`lto=true`、`strip=true`：`src-tauri/Cargo.toml:31-35`。
 

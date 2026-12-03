@@ -4,8 +4,8 @@
 | --- | --- |
 | 规格版本 | 2026-11 第 6 版 |
 | 上游规格 | [SPEC.md](../SPEC.md) |
-| 任务状态 | **Phase 0 – Phase 4 全部修复与重构已实施（自动化门禁全绿，待真机冒烟）** |
-| 代码基线 | 分支 `master @ f65df0a` + Phase 4 全部改动（Schema v5；Rust 103 项单测；CI 全端门禁；4 个前端测试套件） |
+| 任务状态 | **Phase 0 – Phase 4 全部修复与重构已完成（已通过真机冒烟并发布 v0.2.0）** |
+| 代码基线 | 分支 `master @ 382c328`（版本 `v0.2.0`；Schema v5；Rust 103 项单测；CI 全端门禁；4 个前端测试套件） |
 | 已完成范围 | **Phase 0 + Phase 1 + Phase 2 + Phase 3 + Phase 4 —— ✅ 已全部完成** |
 
 ---
@@ -33,7 +33,7 @@
 | **2. 统一错误契约（`AppError` ↔ `ApiError`）** | 后端业务/系统失败统一返回 `AppError { code, message }`（仅 `validate_name`/`setup` 等显式状态接口按契约返回状态结构体）；前端 `api.js` 收口 `call(cmd, args)` 包装器，将所有 reject 标准化为 `ApiError extends Error`（含 `.code` / `.message`）。 | `src-tauri/src/error.rs`（新建）、`frontend/src/api.js` |
 | **3. 协议变更同提交原子交付** | 任何命令签名、参数大小写、响应字段增删，必须在**同一提交**内同步完成：`Rust command/DTO` → `api.js` → `Vue 调用方` → `契约单测` → [接口清单](../docs/technical/接口清单.md)。 | Git 单提交门禁 |
 | **4. 双向自动化契约门禁** | ① Rust 侧补 IPC serde 契约单测（锁定 JSON 字段名、三态 `opt_opt`、`AppError` 结构）；<br>② 前端引入 `eslint` + `eslint-plugin-vue` + JSDoc `checkJs` + `npm test`，在构建前拦住未用变量（如 `seq`）、`v-for` ref 数组、未捕获 Promise 与非法参数。 | `commands.rs`、`frontend/package.json` |
-| **5. `mangashelf://` 响应状态码规范** | `200`（带 `Content-Type` + `X-Content-Type-Options: nosniff` + `Cache-Control`）、`403`（路径越出库根）、`404`（对象/图片/文件不存在）、`413`（超体积上限）、`415`（非图片格式拒绝输出）。 | `src-tauri/src/lib.rs` |
+| **5. `mangashelf://` 响应状态码规范** | `200`（带 `Content-Type` + `X-Content-Type-Options: nosniff` + `Cache-Control`）、`403`（路径越出库根）、`404`（对象/图片/文件不存在）、`413`（超体积上限）、`415`（非图片格式拒绝输出）。 | `src-tauri/src/protocol.rs` |
 
 ---
 
