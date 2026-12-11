@@ -43,6 +43,9 @@ export const store = reactive({
   catalog: [],
   series: [],
   directoryBookmarks: [],
+  directoryBookmarksObjId: null,
+  directoryBookmarksLoading: false,
+  directoryBookmarksError: false,
   reloadTick: 0,
   view: { name: 'shelf' }, // shelf | directory | reader
 
@@ -156,18 +159,43 @@ export async function refreshCatalog() {
   } catch { /* 保留已有全局目录，避免瞬时失败清空搜索建议 */ }
 }
 
+function resetDirectoryBookmarks() {
+  store.directoryBookmarks = []
+  store.directoryBookmarksObjId = null
+  store.directoryBookmarksLoading = false
+  store.directoryBookmarksError = false
+}
+
 export async function loadDirectoryBookmarks(objId) {
   const gen = ++bmLoadGen
   if (!objId) {
-    store.directoryBookmarks = []
+    resetDirectoryBookmarks()
     return
   }
+  const switching = store.directoryBookmarksObjId !== objId
+  if (switching) {
+    store.directoryBookmarks = []
+    store.directoryBookmarksObjId = objId
+    store.directoryBookmarksLoading = true
+  }
+  store.directoryBookmarksError = false
   try {
     const list = await api.bookmarks(objId)
     if (gen === bmLoadGen && (!store.directory?.obj?.id || store.directory.obj.id === objId)) {
       store.directoryBookmarks = Array.isArray(list) ? list : []
+      store.directoryBookmarksObjId = objId
+      store.directoryBookmarksLoading = false
+      store.directoryBookmarksError = false
     }
-  } catch { /* 保留已有书签，避免瞬时失败闪烁 */ }
+  } catch (e) {
+    console.warn('[详情页] 书签加载失败:', e)
+    if (gen === bmLoadGen && (!store.directory?.obj?.id || store.directory.obj.id === objId)) {
+      store.directoryBookmarksLoading = false
+      if (switching || store.directoryBookmarks.length === 0) {
+        store.directoryBookmarksError = true
+      }
+    }
+  }
 }
 
 export async function refreshActiveView() {
@@ -183,7 +211,7 @@ export async function refreshActiveView() {
           await loadDirectoryBookmarks(id)
         } else {
           store.directory = null
-          store.directoryBookmarks = []
+          resetDirectoryBookmarks()
           store.view = { name: 'shelf' }
         }
       }
@@ -191,7 +219,7 @@ export async function refreshActiveView() {
       if (e?.message?.includes('不存在') || e?.code === 'NOT_FOUND') {
         if (store.view.name === 'directory' && store.directory?.obj?.id === id) {
           store.directory = null
-          store.directoryBookmarks = []
+          resetDirectoryBookmarks()
           store.view = { name: 'shelf' }
         }
       }

@@ -563,7 +563,8 @@ function revealObj(obj) {
 }
 
 async function changeCover(obj) {
-  const path = await fileDialog.pickFile('选择封面图片', store.supportedExtensions)
+  const defaultPath = await api.objectStoragePath(obj.id).catch(() => null)
+  const path = await fileDialog.pickFile('选择封面图片', store.supportedExtensions, defaultPath)
   if (!path) return
   try {
     await api.setCoverFromFile(obj.id, path)

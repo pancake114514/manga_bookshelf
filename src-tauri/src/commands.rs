@@ -710,6 +710,34 @@ pub fn open_in_explorer(
         .map_err(|e| format!("打开资源管理器失败: {e}"))
 }
 
+fn resolve_object_storage_path(
+    svc: &LibraryService,
+    oid: &str,
+) -> Result<Option<String>, String> {
+    let Some(obj) = svc.get_object(oid)? else {
+        return Ok(None);
+    };
+    let Some(path) = obj.storage_path.filter(|p| !p.trim().is_empty()) else {
+        return Ok(None);
+    };
+    if !protocol::is_path_within_storage_root(svc, &path) {
+        return Ok(None);
+    }
+    if !Path::new(&path).is_dir() {
+        return Ok(None);
+    }
+    Ok(Some(path_utils::strip_win_verbatim(&path).into_owned()))
+}
+
+/// 获取对象的有效存储目录（仅在目录位于图库根内且实际存在时返回，供前端文件选择框设 defaultPath）
+#[tauri::command(async)]
+pub fn get_object_storage_path(
+    svc: State<'_, LibraryService>,
+    oid: String,
+) -> Result<Option<String>, String> {
+    resolve_object_storage_path(&svc, &oid)
+}
+
 
 // ── 单元测试 ────────────────────────────────────────────────────────────────
 #[cfg(test)]
@@ -906,5 +934,43 @@ mod tests {
         assert_eq!(series_filter, vec!["系列A".to_string()]);
         assert_eq!(tag_filters.get("author").unwrap(), &vec!["作者甲".to_string(), "作者乙".to_string()]);
         assert!(!tag_filters.contains_key("empty"));
+    }
+
+    #[test]
+    fn resolve_object_storage_path_validates_dir_and_root() {
+        use crate::db::Tags;
+        let d = std::env::temp_dir().join(format!("ms_cmd_sp_{}", uuid::Uuid::new_v4()));
+        let src = d.join("src");
+        let root = d.join("storage");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let px = image::RgbImage::from_pixel(4, 4, image::Rgb([10, 20, 30]));
+        px.save(src.join("1.png")).unwrap();
+
+        let svc = LibraryService::new(d.join("lib.db").to_str().unwrap()).unwrap();
+        svc.set_config("storage_root", root.to_str().unwrap()).unwrap();
+        svc.import_directory(
+            "obj-cover-dir",
+            "测试封面目录",
+            &Tags::default(),
+            src.to_str().unwrap(),
+            root.to_str().unwrap(),
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let resolved = resolve_object_storage_path(&svc, "obj-cover-dir").unwrap();
+        let p = resolved.expect("有效存储目录应返回 Some");
+        assert!(Path::new(&p).is_dir());
+        assert!(!p.starts_with(r"\\?\"));
+
+        assert_eq!(resolve_object_storage_path(&svc, "missing-id").unwrap(), None);
+
+        fs::remove_dir_all(&p).unwrap();
+        assert_eq!(resolve_object_storage_path(&svc, "obj-cover-dir").unwrap(), None);
+
+        let _ = fs::remove_dir_all(&d);
     }
 }

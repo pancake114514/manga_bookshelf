@@ -1,6 +1,6 @@
 <template>
   <!-- 详情页对象侧栏（常驻）：同系列分卷导航 + 书签列表 + 信息脚注。
-       分卷/书签段按内容显隐；脚注永远保留，避免整栏消失的突兀感。
+       分卷与书签段常驻显示，无内容时展示极简空态，避免展开后出现大块空白；
        可收起为细条（收起钮 / 拖动分隔条 / Ctrl+B），宽度 180–400 拖动可调 -->
   <aside class="dir-side" :class="{ collapsed }" :style="{ width: width + 'px' }">
     <div class="side-inner">
@@ -9,9 +9,9 @@
           <IconChevronLeft :size="13" />
         </button>
       </div>
-      <div v-if="vols.length > 1" class="side-group">
-        <div class="side-title">系列 · {{ obj.series_name }}</div>
-        <div class="vol-list">
+      <div class="side-group">
+        <div class="side-title" :title="obj.series_name || '分卷'">{{ obj.series_name ? `系列 · ${obj.series_name}` : '分卷' }}</div>
+        <div v-if="vols.length > 1" class="vol-list">
           <button v-for="v in vols" :key="v.id" type="button" class="vol-row"
                   :class="{ current: v.id === obj.id }"
                   :aria-current="v.id === obj.id ? 'page' : undefined"
@@ -26,11 +26,14 @@
             </div>
           </button>
         </div>
+        <div v-else-if="!obj.series_id" class="side-empty">未归入系列</div>
+        <div v-else-if="volsError" class="side-empty">分卷加载失败</div>
+        <div v-else-if="!volsLoading" class="side-empty">暂无其他分卷</div>
       </div>
 
-      <div v-if="bookmarks.length" class="side-group">
+      <div class="side-group">
         <div class="side-title">书签</div>
-        <div class="bm-list">
+        <div v-if="bookmarks.length" class="bm-list">
           <button v-for="b in bookmarks" :key="b.id" type="button" class="bm-row"
                   :aria-label="b.note ? `跳到第 ${b.page_idx + 1} 页：${b.note}` : `跳到第 ${b.page_idx + 1} 页`"
                   :title="b.note ? `P${b.page_idx + 1}：${b.note}` : `跳到第 ${b.page_idx + 1} 页`"
@@ -39,6 +42,11 @@
             <span class="bm-page">P{{ b.page_idx + 1 }}</span>
             <span class="bm-note">{{ b.note || obj.images[b.page_idx]?.filename || '' }}</span>
           </button>
+        </div>
+        <div v-else-if="bookmarksError" class="side-empty">书签加载失败</div>
+        <div v-else-if="!bookmarksLoading" class="side-empty">
+          <div>暂无书签</div>
+          <div class="side-empty-hint">阅读时按 B 添加</div>
         </div>
       </div>
 
@@ -83,22 +91,55 @@ const collapsed = computed(() => store.ui.sidebar.directory)
 const width = computed(() => sidebarWidth('directory'))
 
 const vols = ref([])
-// 与 DirectoryView 共享同一份书签状态，避免重复 IPC 请求与同步撕裂
-const bookmarks = computed(() => store.directoryBookmarks)
+const volsLoading = ref(false)
+const volsError = ref(false)
+// 与 DirectoryView 共享同一份书签状态，并校验当前对象 ID 防止同级挂载顺序或切换时闪出旧数据/误显空态
+const bookmarks = computed(() =>
+  store.directoryBookmarksObjId === props.obj?.id ? store.directoryBookmarks : []
+)
+const bookmarksLoading = computed(() =>
+  store.directoryBookmarksLoading || store.directoryBookmarksObjId !== props.obj?.id
+)
+const bookmarksError = computed(() =>
+  store.directoryBookmarksObjId === props.obj?.id && store.directoryBookmarksError
+)
 
 // 代际守卫：换卷、切换 R-18 或外部数据刷新时旧请求可能晚到，直接回写会让新卷显示旧分卷列表
 let loadGen = 0
+let loadedSeriesId = null
 watch([() => props.obj?.series_id, () => store.r18, () => store.reloadTick], load, { immediate: true })
 
 async function load() {
   const my = ++loadGen
-  vols.value = []
-  const o = props.obj
-  if (!o?.series_id) return
-  const vs = await api.seriesVolumes(o.series_id, store.r18)
-    .catch(e => { console.warn('[详情侧栏] 分卷加载失败:', e); return [] })
-  if (my !== loadGen) return
-  vols.value = vs
+  const sid = props.obj?.series_id ?? null
+  if (!sid) {
+    loadedSeriesId = null
+    vols.value = []
+    volsLoading.value = false
+    volsError.value = false
+    return
+  }
+  const switchingSeries = loadedSeriesId !== sid
+  if (switchingSeries) {
+    vols.value = []
+    volsLoading.value = true
+  }
+  volsError.value = false
+  try {
+    const vs = await api.seriesVolumes(sid, store.r18)
+    if (my !== loadGen) return
+    loadedSeriesId = sid
+    vols.value = Array.isArray(vs) ? vs : []
+    volsLoading.value = false
+    volsError.value = false
+  } catch (e) {
+    console.warn('[详情侧栏] 分卷加载失败:', e)
+    if (my !== loadGen) return
+    volsLoading.value = false
+    if (switchingSeries || vols.value.length === 0) {
+      volsError.value = true
+    }
+  }
 }
 
 const progressPct = computed(() => readProgressPct(props.obj))
@@ -149,6 +190,12 @@ async function openFolder() {
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .side-group { min-width: 0; }
+.side-empty {
+  font-size: 12px; line-height: 1.5; opacity: .5;
+}
+.side-empty-hint {
+  font-size: 11px; opacity: .8; margin-top: 2px;
+}
 
 /* 分卷列表 */
 /* 分卷列表：超长系列封顶滚动，避免把书签/脚注挤出视野 */

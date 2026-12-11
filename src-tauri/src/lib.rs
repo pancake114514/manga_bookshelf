@@ -79,6 +79,7 @@ pub fn run() {
             commands::apply_verify_fixes,
             commands::get_series_volumes,
             commands::open_in_explorer,
+            commands::get_object_storage_path,
         ])
         // 关闭拦截：迁移/删除/导入/修复进行中时阻止直接退出，确认后才放行
         .on_window_event({

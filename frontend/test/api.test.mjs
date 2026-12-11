@@ -64,6 +64,7 @@ function check(desc, cond) {
     await api.objects('测试', false, { author: ['A'], series: ['S1'] })
     await api.series()
     await api.series(true)
+    await api.objectStoragePath('o1')
     check('seriesVolumes default calls get_series_volumes', calls[0]?.cmd === 'get_series_volumes')
     check('seriesVolumes default passes sid and camelCase includeR18=false',
       calls[0]?.args?.sid === 's1'
@@ -83,6 +84,8 @@ function check(desc, cond) {
       calls[3]?.cmd === 'get_series' && calls[3]?.args?.includeR18 === false)
     check('series(true) passes camelCase includeR18=true',
       calls[4]?.cmd === 'get_series' && calls[4]?.args?.includeR18 === true)
+    check('objectStoragePath calls get_object_storage_path with oid',
+      calls[5]?.cmd === 'get_object_storage_path' && calls[5]?.args?.oid === 'o1')
   } finally {
     if (prevTauri === undefined) delete globalThis.__TAURI_INTERNALS__
     else globalThis.__TAURI_INTERNALS__ = prevTauri

@@ -63,7 +63,7 @@ watchEffect(() => {
   for (const [k, v] of Object.entries(cssVars(store.theme))) root.style.setProperty(k, v)
 })
 
-// 主界面侧栏：书架用标签筛选；详情页用对象侧栏（组件内部按内容动态隐藏）
+// 主界面侧栏：书架用标签筛选；详情页用对象侧栏（分卷与书签段常驻显示）
 const showSidebar = computed(() => store.view.name === 'shelf')
 const showTitleBar = computed(() => !store.ready || !store.storageRoot)
 

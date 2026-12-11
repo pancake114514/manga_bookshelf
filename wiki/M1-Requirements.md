@@ -55,7 +55,7 @@
 | R-SERIES-04 | 书架支持平铺/系列分组双视图，分组可折叠 | 分组键为 series_name，遗漏的归「未分组」并排最后；组间按系列名中文排序；组内 volume 升序且空卷号殿后，再按当前全局排序键 | frontend/src/components/Bookshelf.vue:176-227 |
 | R-SERIES-05 | 分组视图同样遵守渐进渲染预算 | 折叠组不占预算；组头「共 N 卷」始终显示全量计数，组内仅渲染预算内的成员 | frontend/src/components/Bookshelf.vue:217-226 |
 | R-SERIES-06 | 系列列表返回成员数与首封面 | first_cover 取该系列内 volume 最小（NULL 殿后）对象的 cover_image；列表按系列名排序 | src-tauri/src/db.rs:697-726 |
-| R-SERIES-07 | 详情页侧栏可按卷号跳转同系列其他卷 | 按 series_id 取全部卷，排序为「有卷号在前 → 卷号升序 → 创建时间」；仅当卷数 > 1 时显示分卷列表，当前卷高亮 | src-tauri/src/db.rs:644-664、frontend/src/components/DirectorySidebar.vue:12-26 |
+| R-SERIES-07 | 详情页侧栏可按卷号跳转同系列其他卷 | 按 series_id 取全部卷，排序为「有卷号在前 → 卷号升序 → 创建时间」；分卷段常驻显示：卷数 > 1 时显示分卷列表并高亮当前卷，未归入系列显示「未归入系列」，仅可见 1 卷显示「暂无其他分卷」 | src-tauri/src/db.rs:644-664、frontend/src/components/DirectorySidebar.vue:12-32 |
 | R-SERIES-08 | 系列变空时自动清理，不留空系列 | 对象移出或删除后执行 prune_empty_series（幂等） | src-tauri/src/db.rs:427-439、src-tauri/src/service.rs:498-499、590-591 |
 
 ## 4. 详情页（R-DETAIL）
@@ -67,7 +67,7 @@
 | R-DETAIL-03 | 缩略图网格展示全部页，固定列宽 | 列宽 150px 固定，auto-fill 排列，不随窗口伸缩；每格显示文件名 | frontend/src/components/DirectoryView.vue:33-43、154-157 |
 | R-DETAIL-04 | 有书签的页显示角标 | 进入详情页按对象 ID 加载书签并转成页下标集合；切换同系列其他卷时必须重新加载（否则沿用上一卷的角标） | frontend/src/components/DirectoryView.vue:58-68、35-41 |
 | R-DETAIL-05 | 双击缩略图从该页进入阅读器 | 传入 index=该页下标、from=directory，返回时回详情页 | frontend/src/components/DirectoryView.vue:111-114、frontend/src/components/Reader.vue:462-468 |
-| R-DETAIL-06 | 对象侧栏：分卷导航 + 书签列表 + 张数/进度 + 打开存储目录 | 书签行显示 P{page_idx+1} 与备注（无备注回退文件名），点击进阅读器定位；脚注显示「N 张 · 已读 x%」；打开目录失败给出错误提示 | frontend/src/components/DirectorySidebar.vue:28-48、96-120 |
+| R-DETAIL-06 | 对象侧栏：分卷导航 + 书签列表 + 张数/进度 + 打开存储目录 | 分卷与书签段常驻显示（无书签时显示「暂无书签 / 阅读时按 B 添加」）；书签行显示 P{page_idx+1} 与备注（无备注回退文件名），点击进阅读器定位；脚注显示「N 张 · 已读 x%」；打开目录失败给出错误提示 | frontend/src/components/DirectorySidebar.vue:12-60、148-171 |
 | R-DETAIL-07 | 详情页与书架侧栏宽度/收起态分别记忆 | 侧栏宽度 180–400px 可拖，收起为 28px 细条；Ctrl+B 切换；书架与详情各自一套持久化键 | frontend/src/constants.js:19-22、frontend/src/sidebar.js:8-44、frontend/src/store.js:129-138 |
 
 ## 5. 阅读器（R-READER）

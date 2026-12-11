@@ -570,12 +570,15 @@ function onBarUp() {
   font-size: 11px; line-height: 14px; color: var(--text2); opacity: .8;
 }
 
-/* 书签刻度：通高细线，定位公式同 knob */
+/* 书签刻度：围绕轨道中心对称的短竖线（12px，不压下方页码），透明伪元素扩充点击热区 */
 .bm-tick {
-  position: absolute; top: 2px; bottom: 2px; width: 3px;
+  position: absolute; top: 14px; height: 12px; width: 3px;
   cursor: pointer;
   background: var(--ms-primary);
   z-index: 1;
+}
+.bm-tick::before {
+  content: ''; position: absolute; inset: -4px;
 }
 .bm-tick:hover { filter: brightness(1.2); }
 

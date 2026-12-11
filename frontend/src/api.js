@@ -61,6 +61,8 @@ export const api = {
   objects: (q = '', includeR18 = false, filters = {}) =>
     call('get_objects', { q, includeR18, filters }),
   object: (id) => call('get_object_detail', { oid: id }),
+  /** @param {string} id @returns {Promise<string | null>} */
+  objectStoragePath: (id) => call('get_object_storage_path', { oid: id }),
   tagValues: () => call('get_tag_values'),
 
   // 对象变更
@@ -190,14 +192,20 @@ export const dialog = {
    * 单选图片文件（如换封面）
    * @param {string} [title]
    * @param {string[]} [extensions]
+   * @param {string | null} [defaultPath]
    * @returns {Promise<string | null>}
    */
-  async pickFile(title = '选择文件', extensions = undefined) {
-    const result = await openDialog({
+  async pickFile(title = '选择文件', extensions = undefined, defaultPath = undefined) {
+    /** @type {import('@tauri-apps/plugin-dialog').OpenDialogOptions} */
+    const opts = {
       multiple: false,
       title,
       filters: imageFilters(extensions),
-    })
+    }
+    if (typeof defaultPath === 'string' && defaultPath.trim()) {
+      opts.defaultPath = defaultPath
+    }
+    const result = await openDialog(opts)
     return typeof result === 'string' && result ? result : null
   },
   /**
